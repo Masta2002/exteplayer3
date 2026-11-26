@@ -1437,7 +1437,7 @@ buffers (first packet, new sample rate or channel count).
 
 ## ✅ Receiver validation still required
 
-Host tests do **not** certify ARM/MIPS/SH4 cross-builds, DVB driver behavior,
+Host tests do **not** certify ARMv7/AArch64/MIPS/SH4 cross-builds, DVB driver behavior,
 decoder compatibility, audible lip sync, PCM CPU load or long-running live
 provider/SSAI behavior. Before deployment, check on representative receivers:
 
