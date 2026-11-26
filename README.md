@@ -62,9 +62,9 @@
 >   against FFmpeg only;
 > - no ipk release workflow and no prebuilt packages (the feeds ship the
 >   player), no SonarCloud workflow (the project `oe-alliance_exteplayer3` is
->   analysed by SonarCloud's automatic analysis);
-> - HLS options for URLs containing `.m3u` (see
->   [HTTP input](#-http-input-hls-options-and-stall-limits)).
+>   analysed by SonarCloud's automatic analysis).
+>
+> The player code itself has no OE-A specific changes.
 >
 > The rest of this file is the documentation of skyjet18/exteplayer3; PR
 > numbers (#…) refer to that repository.
@@ -568,12 +568,6 @@ plays: `"hlsseg"` in `EPLAYER3_EXTENDED` is a bit mask, `1` segments with any
 name (always set), `2` an image in front of the TS data (the linked FFmpeg
 has `skip_image_head`). A front end that otherwise buffers such streams
 with a downloader first can play them directly when the bit is set.
-
-In this OE-Alliance tree, URLs containing `.m3u` also get the HLS options of
-the OE-A player: `recv_buffer_size=4194304`, `max_reload=10` and
-`http_multiple=1`; a value given with `-f` is kept. `live_start_index` is not
-set, so an unfinished EVENT playlist starts on its first segment as FFmpeg
-decides by default.
 
 URLs containing `.m3u` additionally send `Accept-Encoding: gzip`, but only when
 `avformat_configuration()` contains `--enable-zlib` and the `-h` headers hold

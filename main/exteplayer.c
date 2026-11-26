@@ -1938,9 +1938,7 @@ int main(int argc, char* argv[])
     
     uint32_t linuxDvbBufferSizeMB = 0; 
     
-    /* long command lines (OE-A ad23c21: long urls of its front ends; dk
-     * with several key pairs) */
-    char argvBuff[2048];
+    char argvBuff[256];
     memset(argvBuff, '\0', sizeof(argvBuff));
     int commandRetVal = -1;
 
