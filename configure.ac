@@ -1,5 +1,7 @@
 AC_PREREQ([2.69])
-AC_INIT([exteplayer3], [185], [oe-alliance])
+dnl the version is the one of the EPLAYER3_EXTENDED start message in
+dnl main/exteplayer.c, keep both the same
+AC_INIT([exteplayer3], [187], [oe-alliance])
 AC_CONFIG_AUX_DIR([build-aux])
 AC_CONFIG_MACRO_DIR([m4])
 
@@ -45,8 +47,8 @@ AC_SUBST([DL_LIBS])
 
 # ---------------------------------------------------------------------------
 # Optional: DreamNextGen build (AMlogic dreamone/dreamtwo)
-#   - ALSA audio output module (output/dream_audio.c)
-#   - amstream_vbuf video output module (output/dream_video.c)
+#   - video through VIDEO_SET_FRAME of video0 (output/dream_video.c)
+#   - audio through the dreamaudio device (output/linuxdvb_mipsel.c)
 # ---------------------------------------------------------------------------
 AC_ARG_ENABLE([dreamnextgen],
     [AS_HELP_STRING([--enable-dreamnextgen],
@@ -75,8 +77,8 @@ fi
 AC_DEFINE([_FILE_OFFSET_BITS],   [64], [Largefile])
 AC_DEFINE([_LARGEFILE64_SOURCE], [1],  [Largefile64])
 AC_DEFINE([_LARGEFILE_SOURCE],   [1],  [Largefile])
-AC_DEFINE([AUDIO_GET_PTS], [VIDEO_GET_PTS],
-          [Older kernel headers lack AUDIO_GET_PTS — alias the video ioctl])
+AC_DEFINE([AUDIO_GET_PTS], [_IOR('o', 19, __u64)],
+          [linux/dvb/audio.h has AUDIO_GET_PTS up to Linux 4.17 only])
 
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_FILES([Makefile])

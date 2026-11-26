@@ -31,7 +31,7 @@
 #include "debug.h"
 
 /* ***************************** */
-/* Makros/Constants              */
+/* Macros/Constants              */
 /* ***************************** */
 #define TRACKWRAP 20
 
@@ -46,7 +46,7 @@ static const char FILENAME[] = __FILE__;
 /* ***************************** */
 
 /* ***************************** */
-/* Varaibles                     */
+/* Variables                     */
 /* ***************************** */
 
 static Track_t * Tracks = NULL;
@@ -66,7 +66,7 @@ static int ManagerAdd(Context_t  *context, Track_t track) {
 
     audio_mgr_printf(10, "%s::%s name=\"%s\" encoding=\"%s\" id=%d\n", FILENAME, __FUNCTION__, track.Name, track.Encoding, track.Id);
 
-    if (Tracks == NULL)
+    if (Tracks == NULL) 
     {
         Tracks = calloc(TRACKWRAP, sizeof(Track_t));
         if (!Tracks)
@@ -88,9 +88,9 @@ static int ManagerAdd(Context_t  *context, Track_t track) {
     }
 
     int i = 0;
-    for (i = 0; i < TRACKWRAP; i++)
+    for (i = 0; i < TRACKWRAP; i++) 
     {
-        if (Tracks[i].Id == track.Id)
+        if (Tracks[i].Id == track.Id) 
         {
             replaceTrack(&Tracks[i], &track);
             Tracks[i].pending = 0;
@@ -98,12 +98,12 @@ static int ManagerAdd(Context_t  *context, Track_t track) {
         }
     }
 
-    if (TrackCount < TRACKWRAP)
+    if (TrackCount < TRACKWRAP) 
     {
         copyTrack(&Tracks[TrackCount], &track);
         TrackCount++;
-    }
-    else
+    } 
+    else 
     {
         audio_mgr_err("%s:%s TrackCount out if range %d - %d\n", FILENAME, __FUNCTION__, TrackCount, TRACKWRAP);
         return cERR_AUDIO_MGR_ERROR;
@@ -118,13 +118,13 @@ static int ManagerAdd(Context_t  *context, Track_t track) {
     return cERR_AUDIO_MGR_NO_ERROR;
 }
 
-static TrackDescription_t* ManagerList(Context_t  *context __attribute__((unused)))
+static TrackDescription_t* ManagerList(Context_t  *context __attribute__((unused))) 
 {
     int i = 0;
     TrackDescription_t *tracklist = NULL;
 
     audio_mgr_printf(10, "%s::%s\n", FILENAME, __FUNCTION__);
-    if (Tracks != NULL)
+    if (Tracks != NULL) 
     {
         tracklist = malloc(sizeof(TrackDescription_t) *((TrackCount) + 1));
         if (tracklist == NULL)
@@ -132,18 +132,22 @@ static TrackDescription_t* ManagerList(Context_t  *context __attribute__((unused
             audio_mgr_err("%s:%s malloc failed\n", FILENAME, __FUNCTION__);
             return NULL;
         }
-
+        
         int j = 0;
-        for (i = 0; i < TrackCount; ++i)
+        for (i = 0; i < TrackCount; ++i) 
         {
             if (Tracks[i].pending || Tracks[i].Id < 0)
             {
                 continue;
             }
-
+            
             tracklist[j].Id = Tracks[i].Id;
             tracklist[j].Name = strdup(Tracks[i].Name);
             tracklist[j].Encoding = strdup(Tracks[i].Encoding);
+            tracklist[j].Title = Tracks[i].Title ? strdup(Tracks[i].Title) : NULL;
+            tracklist[j].Description = Tracks[i].Description;
+            tracklist[j].channels = Tracks[i].channels;
+            tracklist[j].audio_info = Tracks[i].audio_info;
             ++j;
         }
         tracklist[j].Id = -1;
@@ -167,7 +171,7 @@ static int ManagerDel(Context_t * context) {
         }
         free(Tracks);
         Tracks = NULL;
-    }
+    } 
     else
     {
         audio_mgr_err("%s::%s nothing to delete!\n", FILENAME, __FUNCTION__);
@@ -197,7 +201,7 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
     pthread_mutex_lock(&track_mutex);
     switch(command)
     {
-    case MANAGER_ADD:
+    case MANAGER_ADD: 
     {
         Track_t * track = argument;
         ret = ManagerAdd(context, *track);
@@ -218,8 +222,8 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
         *((int*)argument) = TrackCount;
         break;
     }
-
-    case MANAGER_GET:
+    
+    case MANAGER_GET: 
     {
         audio_mgr_printf(20, "%s::%s MANAGER_GET\n", FILENAME, __FUNCTION__);
 
@@ -233,7 +237,7 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
         }
     break;
     }
-    case MANAGER_GET_TRACK_DESC:
+    case MANAGER_GET_TRACK_DESC: 
     {
         if ((TrackCount > 0) && (CurrentTrack >=0))
         {
@@ -245,6 +249,10 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
                 track->Id       = Tracks[CurrentTrack].Id;
                 track->Name     = strdup(Tracks[CurrentTrack].Name);
                 track->Encoding = strdup(Tracks[CurrentTrack].Encoding);
+                track->Title    = Tracks[CurrentTrack].Title ? strdup(Tracks[CurrentTrack].Title) : NULL;
+                track->Description = Tracks[CurrentTrack].Description;
+                track->channels = Tracks[CurrentTrack].channels;
+                track->audio_info = Tracks[CurrentTrack].audio_info;
             }
         }
         else
@@ -253,7 +261,7 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
         }
     break;
     }
-    case MANAGER_GET_TRACK:
+    case MANAGER_GET_TRACK: 
     {
         audio_mgr_printf(20, "%s::%s MANAGER_GET_TRACK\n", FILENAME, __FUNCTION__);
 
@@ -271,7 +279,11 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
     {
         if ((TrackCount > 0) && (CurrentTrack >=0))
         {
-            *((char**)argument) = (char *)strdup(Tracks[CurrentTrack].Encoding);
+            /* a transcoded track is written as the codec it is encoded to */
+            *((char**)argument) = (char *)strdup(Tracks[CurrentTrack].transcode == 1 ? "A_AC3" :
+                                                 Tracks[CurrentTrack].transcode == 2 ? "A_AAC" :
+                                                 Tracks[CurrentTrack].transcode == 4 ? "A_EAC3" :
+                                                 Tracks[CurrentTrack].Encoding);
         }
         else
         {
@@ -298,14 +310,14 @@ static int Command(void  *_context, ManagerCmd_t command, void * argument)
 
         for (i = 0; i < TrackCount; i++)
         {
-            if (Tracks[i].Id == *((int*)argument))
+            if (Tracks[i].Id == *((int*)argument)) 
             {
                 CurrentTrack = i;
                 break;
             }
         }
 
-        if (i == TrackCount)
+        if (i == TrackCount) 
         {
             audio_mgr_err("%s::%s track id %d unknown\n", FILENAME, __FUNCTION__, *((int*)argument));
             ret = cERR_AUDIO_MGR_ERROR;

@@ -23,10 +23,6 @@
 /* Includes                      */
 /* ***************************** */
 
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
-
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -54,7 +50,7 @@
 #include "writer.h"
 
 /* ***************************** */
-/* Makros/Constants              */
+/* Macros/Constants              */
 /* ***************************** */
 
 /* ***************************** */
@@ -62,7 +58,7 @@
 /* ***************************** */
 
 /* ***************************** */
-/* Varaibles                     */
+/* Variables                     */
 /* ***************************** */
 static bool must_send_header = false;
 static uint8_t *private_data = NULL;
@@ -94,7 +90,7 @@ static int writeDataSimple(WriterAVCallData_t *call)
     iov[1].iov_base = call->data;
     iov[1].iov_len = call->len;
 
-    return call->WriteV(call->fd, iov, 2);;
+    return call->WriteV(call->fd, iov, 2);
 }
 
 static int writeDataBCMV(WriterAVCallData_t *call)
@@ -131,7 +127,7 @@ static int writeDataBCMV(WriterAVCallData_t *call)
     // pes header
     if (pes_header_len != WriteExt(call->WriteV, call->fd, PesHeader, pes_header_len)) return -1;
     if (bytes != WriteExt(call->WriteV, call->fd, call->data, bytes)) return -1;
-
+    
     offs += bytes;
 
     while (bytes < call->len)
@@ -172,7 +168,7 @@ static int writeData(void *_call)
         return 0;
     }
 
-    mjpeg_printf(10, "VideoPts %lld\n", call->Pts);
+    mjpeg_printf(10, "VideoPts %llu\n", call->Pts);
 
     if (STB_HISILICON == GetSTBType()) {
         return writeDataSimple(_call);
@@ -195,7 +191,7 @@ static int resetAVS()
 static int writeDataAVS(void *_call)
 {
     WriterAVCallData_t *call = (WriterAVCallData_t *)_call;
-    if (call == NULL || call->data == NULL || call->len <= 0)
+    if (call == NULL || call->data == NULL || call->len == 0)
         return 0;
 
     bool intra = call->len > 3 && call->data[0] == 0 && call->data[1] == 0 && call->data[2] == 1 && call->data[3] == 0xb3;
@@ -273,6 +269,7 @@ struct Writer_s WriterVideoRV40 = {
     &capsRV40
 };
 
+#ifdef HAVE_DREAMNEXTGEN
 static WriterCaps_t capsAVS = {
     "avs",
     eVideo,
@@ -288,6 +285,7 @@ struct Writer_s WriterVideoAVS = {
     NULL,
     &capsAVS
 };
+#endif
 
 static WriterCaps_t capsAVS2 = {
     "avs2",

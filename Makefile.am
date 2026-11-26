@@ -2,7 +2,11 @@ ACLOCAL_AMFLAGS = -I m4
 
 bin_PROGRAMS = exteplayer3
 
+# The sources take their build defines (HAVE_DREAMNEXTGEN,
+# HAVE_FLV2MPEG4_CONVERTER, large file support, AUDIO_GET_PTS) from
+# config.h, which configure writes: included ahead of every source.
 AM_CPPFLAGS = \
+    -include $(top_builddir)/config.h \
     -I$(srcdir)/include \
     -I$(srcdir)/external \
     -I$(srcdir)/external/flv2mpeg4 \
@@ -16,6 +20,8 @@ AM_CPPFLAGS = \
 
 AM_CFLAGS = -Wall -Wno-unused-parameter -Wno-unused-but-set-variable
 
+# Source list of the player as in exteplayer3_git.bb (SOURCE_FILES, MIPS/ARM
+# set). container/container_ffmpeg.c includes the other container/*.c files.
 exteplayer3_SOURCES = \
     main/exteplayer.c \
     container/container.c \
@@ -51,7 +57,9 @@ exteplayer3_SOURCES = \
     output/writer/mipsel/wmv.c \
     output/writer/mipsel/vc1.c \
     playback/playback.c \
+    tools/ca_bundle.c \
     tools/debug.c \
+    tools/hevc_hdr.c \
     tools/pcm_export.c \
     tools/strbuffer.c \
     external/ffmpeg/src/bitstream.c \
@@ -83,4 +91,14 @@ exteplayer3_LDADD = \
     $(LIBM_LIBS) \
     $(DL_LIBS)
 
-EXTRA_DIST = autogen.sh README.md
+# included by container/container_ffmpeg.c (and cc_ffmpeg.c), not compiled
+# on their own
+EXTRA_DIST = autogen.sh README.md LICENSE \
+    container/buff_ffmpeg.c \
+    container/cc_data.c \
+    container/cc_ffmpeg.c \
+    container/drm_key_ffmpeg.c \
+    container/flv2mpeg4_ffmpeg.c \
+    container/mpeg4p2_ffmpeg.c \
+    container/output_pacing.c \
+    container/wrapped_ffmpeg.c

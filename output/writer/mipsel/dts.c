@@ -49,9 +49,10 @@
 #include "misc.h"
 #include "pes.h"
 #include "writer.h"
+#include "dts_frame.h"
 
 /* ***************************** */
-/* Makros/Constants              */
+/* Macros/Constants              */
 /* ***************************** */
 #define PES_AUDIO_PRIVATE_HEADER_SIZE   16                                // consider maximum private header size.
 #define PES_AUDIO_HEADER_SIZE           (32 + PES_AUDIO_PRIVATE_HEADER_SIZE)
@@ -63,7 +64,7 @@
 /* ***************************** */
 
 /* ***************************** */
-/* Varaibles                     */
+/* Variables                     */
 /* ***************************** */
 
 /* ***************************** */
@@ -76,6 +77,28 @@
 static int32_t reset()
 {
     return 0;
+}
+
+/*
+ * Whether lone DTS core frames are padded to a multiple of four bytes, see
+ * dts_frame.h.  On by default on every box but a Dreambox: the drivers of
+ * several chipsets cannot handle unaligned core frames (silence on Vu+ and
+ * GigaBlue 4K, noise on the SF8008), and a padded frame is valid DTS that
+ * decodes to the same audio. EP3_DTS_PAD=1 / EP3_DTS_PAD=0 in the
+ * environment forces it on / off.
+ */
+static int padCoreFrames(void)
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char *env = getenv("EP3_DTS_PAD");
+        stb_type_t type = GetSTBType();
+        enabled = STB_DREAMBOX != type;
+        if (env && (env[0] == '0' || env[0] == '1') && env[1] == '\0')
+            enabled = env[0] == '1';
+    }
+    return enabled;
 }
 
 static int32_t writeData(void* _call)
@@ -92,9 +115,9 @@ static int32_t writeData(void* _call)
         return 0;
     }
 
-    dts_printf(10, "AudioPts %lld\n", call->Pts);
+    dts_printf(10, "AudioPts %llu\n", call->Pts);
 
-    if ((call->data == NULL) || (call->len <= 0))
+    if ((call->data == NULL) || (call->len == 0))
     {
         dts_err("parsing NULL Data. ignoring...\n");
         return 0;
@@ -113,7 +136,7 @@ static int32_t writeData(void* _call)
     int32_t pos = 0;
     while ((pos + 4) <= Size)
     {
-        // check for DTS-HD
+        // check for DTS-HD 
         if (!strcmp((char*)(Data + pos), "\x64\x58\x20\x25"))
         {
             Size = pos;
@@ -122,7 +145,7 @@ static int32_t writeData(void* _call)
         ++pos;
     }
 #endif
-
+    
 // #define DO_BYTESWAP
 #ifdef DO_BYTESWAP
     /* 16-bit byte swap all data before injecting it */
@@ -133,6 +156,18 @@ static int32_t writeData(void* _call)
         Data[i+1] = Tmp;
     }
 #endif
+
+    if (padCoreFrames())
+    {
+        static uint8_t Padded[DTS_CORE_MAX_FRAME_SIZE];
+        size_t padded = dts_core_aligned_size(Data, Size);
+        if (padded)
+        {
+            dts_core_align(Padded, padded, Data, Size);
+            Data = Padded;
+            Size = padded;
+        }
+    }
 
     struct iovec iov[2];
     iov[0].iov_base = PesHeader;

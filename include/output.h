@@ -28,7 +28,18 @@ typedef enum {
     OUTPUT_GET_PROGRESSIVE,
     OUTPUT_SET_BUFFER_SIZE,
     OUTPUT_GET_BUFFER_SIZE,
+    OUTPUT_GET_VIDEO_INFO,
+    OUTPUT_AUDIO_CHANNEL,
 } OutputCmd_t;
+
+/* The argument of OUTPUT_AUDIO_CHANNEL points to an int with one of these:
+ * the values of enigma2's iAudioChannelSelection (LEFT, STEREO, RIGHT). */
+typedef enum
+{
+    OUTPUT_AUDIO_CHANNEL_LEFT = 0,
+    OUTPUT_AUDIO_CHANNEL_STEREO = 1,
+    OUTPUT_AUDIO_CHANNEL_RIGHT = 2,
+} OutputAudioChannel_t;
 
 typedef struct
 {
@@ -37,18 +48,18 @@ typedef struct
 
     uint8_t         *extradata;
     uint32_t         extralen;
-
+    
     int64_t          pts;
     int64_t          dts;
-
+     
     uint32_t         frameRate;
     uint32_t         timeScale;
-
+    
     uint32_t         width;
     uint32_t         height;
-
+    
     uint32_t         infoFlags;
-
+    
     char            *type;
 } AudioVideoOut_t;
 
@@ -63,7 +74,7 @@ typedef struct
 
     int64_t           pts;
     int64_t           dts;
-    int64_t           durationMS; // duration in miliseconds
+    int64_t           durationMS; // duration in milliseconds
 
     uint32_t         width;
     uint32_t         height;
@@ -72,7 +83,7 @@ typedef struct
 } SubtitleOut_t;
 
 
-typedef struct Output_s
+typedef struct Output_s 
 {
     char * Name;
     int32_t (* Command) (/*Context_t*/void  *, OutputCmd_t, void *);
@@ -83,11 +94,24 @@ typedef struct Output_s
 
 extern Output_t LinuxDvbOutput;
 extern Output_t SubtitleOutput;
+
+/* only forced subtitle cues (--forced-only, so1/so0) */
+void subtitle_forced_only_set(int on);
+int subtitle_forced_only_get(void);
 #ifdef HAVE_DREAMNEXTGEN
 extern Output_t DreamVideoOutput;
 #endif
 
-typedef struct OutputHandler_s
+/* The stop of the DVB decoders right before the _exit() of a fallback of
+ * the stop signals (main/exteplayer.c): bounded, see linuxdvb_mipsel.c. */
+#define LINUXDVB_FALLBACK_NOTHING     0 /* no device open any more */
+#define LINUXDVB_FALLBACK_DONE        1 /* stopped and closed */
+#define LINUXDVB_FALLBACK_PARTIAL     2 /* a device left to the end of the process */
+#define LINUXDVB_FALLBACK_TIMEOUT     3 /* not done within the wait */
+#define LINUXDVB_FALLBACK_NOT_STARTED 4 /* no thread for it */
+int LinuxDvbFallbackStop(void);
+
+typedef struct OutputHandler_s 
 {
     char *Name;
     Output_t *audio;

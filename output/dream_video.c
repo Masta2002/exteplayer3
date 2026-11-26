@@ -165,9 +165,9 @@ static void dv_sysfs_write(const char *path, const char *value)
     fclose(f);
 }
 
-/* dreamvideosink fasst freerun_mode / show_first_frame_nosync nicht an
- * (runtime strace bestätigt). Wir auch nicht. disable_video=0 reicht
- * damit das video plane sichtbar wird. */
+/* dreamvideosink does not touch freerun_mode / show_first_frame_nosync
+ * (confirmed with strace at run time), and neither do we. disable_video=0
+ * is enough to make the video plane visible. */
 static void dv_enable_display(void)
 {
     dv_sysfs_write("/sys/class/video/disable_video", "0");
@@ -284,6 +284,19 @@ static void dv_q_drain(void)
     pthread_mutex_unlock(&dv_q_mu);
 }
 
+/* Waits while the decoder is paused, until a continue or a stop: both are
+ * set under dv_q_mu with a broadcast on dv_q_nonemp. Returns the stop. */
+static int dv_wait_unpaused(void)
+{
+    int stop;
+    pthread_mutex_lock(&dv_q_mu);
+    while (dv_q_paused && !dv_q_stop)
+        pthread_cond_wait(&dv_q_nonemp, &dv_q_mu);
+    stop = dv_q_stop;
+    pthread_mutex_unlock(&dv_q_mu);
+    return stop;
+}
+
 /* Periodic stats — sampled by dv_consumer_main. */
 static uint64_t dv_st_submitted = 0;   /* SET_FRAME calls that returned ok */
 static uint64_t dv_st_dropped   = 0;   /* video buffer clears after a decoder stall */
@@ -330,11 +343,11 @@ static void dv_take_events(int fd)
 }
 
 /* dreamvideosink (runtime strace):
- *   - öffnet video0 mit O_NONBLOCK
- *   - öffnet /dev/amvideo_poll als O_RDWR (hat es offen, polled aber selten)
- *   - macht VIDEO_GET_EVENT drain initial
- *   - poll't VIDEO_GET_PTS regelmäßig zwischen SET_FRAMEs
- *   - bei EAGAIN: wartet auf amvideo_poll. */
+ *   - opens video0 with O_NONBLOCK
+ *   - opens /dev/amvideo_poll O_RDWR (keeps it open, but rarely polls it)
+ *   - drains VIDEO_GET_EVENT at the start
+ *   - polls VIDEO_GET_PTS regularly between SET_FRAMEs
+ *   - on EAGAIN: waits on amvideo_poll. */
 static int dv_submit_frame(int fd, const uint8_t *data, size_t size, int64_t pts_90k)
 {
     struct video_frame fr;
@@ -366,9 +379,8 @@ static int dv_submit_frame(int fd, const uint8_t *data, size_t size, int64_t pts
          * buffer full ends in the write timeout of the driver right after
          * the pause, and the driver drops every frame until a flush */
         if (__atomic_load_n(&dv_q_paused, __ATOMIC_RELAXED)) {
-            if (__atomic_load_n(&dv_q_stop, __ATOMIC_RELAXED))
+            if (dv_wait_unpaused())
                 return -1;
-            usleep(10000);
             clock_gettime(CLOCK_MONOTONIC, &t0);
             continue;
         }
@@ -437,19 +449,22 @@ static void dv_wait_lead(int64_t pts_90k)
     static uint64_t last_vpts = 0;  /* consumer thread only */
     static int still_ms = 0;
     while (!__atomic_load_n(&dv_q_stop, __ATOMIC_RELAXED)) {
-        if (!__atomic_load_n(&dv_q_paused, __ATOMIC_RELAXED)) {
-            uint64_t vpts = dv_tsync_read("/sys/class/tsync/pts_video");
-            if (pts_90k < 0 || vpts == __atomic_load_n(&dv_flush_vpts, __ATOMIC_RELAXED))
-                return;
-            int32_t lead = (int32_t)((uint32_t)pts_90k - (uint32_t)vpts);
-            /* far off is a jump, the decoder sorts it out */
-            if (lead <= DV_LEAD_90K || lead > 10 * 90000)
-                return;
-            still_ms = (vpts == last_vpts) ? still_ms + 10 : 0;
-            if (still_ms > DV_STALL_MS)
-                return;
-            last_vpts = vpts;
+        if (__atomic_load_n(&dv_q_paused, __ATOMIC_RELAXED)) {
+            /* the frame on screen stands: wait for the continue */
+            dv_wait_unpaused();
+            continue;
         }
+        uint64_t vpts = dv_tsync_read("/sys/class/tsync/pts_video");
+        if (pts_90k < 0 || vpts == __atomic_load_n(&dv_flush_vpts, __ATOMIC_RELAXED))
+            return;
+        int32_t lead = (int32_t)((uint32_t)pts_90k - (uint32_t)vpts);
+        /* far off is a jump, the decoder sorts it out */
+        if (lead <= DV_LEAD_90K || lead > 10 * 90000)
+            return;
+        still_ms = (vpts == last_vpts) ? still_ms + 10 : 0;
+        if (still_ms > DV_STALL_MS)
+            return;
+        last_vpts = vpts;
         usleep(10000);
     }
 }
@@ -537,7 +552,7 @@ static int DreamVideoOpen(Context_t *context, char *type)
 
     pthread_mutex_lock(&dv_mutex);
     if (dv_fd < 0) {
-        /* dreamvideosink öffnet video0 O_NONBLOCK + amvideo_poll O_RDWR. */
+        /* dreamvideosink opens video0 O_NONBLOCK + amvideo_poll O_RDWR. */
         dv_fd = open(VIDEO_DEV, O_RDWR | O_NONBLOCK);
         if (dv_fd < 0) {
             DV_DBG("open %s failed: %s", VIDEO_DEV, strerror(errno));

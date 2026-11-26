@@ -8,3 +8,23 @@ SH4Sources.sh
 doall.sh
 make.sh
 
+__pycache__/
+*.pyc
+
+# autotools build
+/m4/
+/build-aux/
+/autom4te.cache/
+/aclocal.m4
+/configure
+/config.h
+/config.h.in
+/config.h.in~
+/config.log
+/config.status
+/stamp-h1
+/Makefile
+/Makefile.in
+.deps/
+.dirstamp
+/exteplayer3
