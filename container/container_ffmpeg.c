@@ -5268,14 +5268,15 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
         if (strstr(filename, ".m3u"))
         {
             /* HLS options of the OE-A tree (509cdeb): a larger receive
-             * buffer, persistent and parallel segment connections, at most
-             * 10 reloads of a playlist without new segments. HLS only, the
-             * larger buffer and keep-alive upset low-bitrate icecast. An
-             * option given with -f keeps its value. */
+             * buffer, parallel segment connections, at most 10 reloads of a
+             * playlist without new segments. HLS only, the larger buffer
+             * upsets low-bitrate icecast. An option given with -f keeps its
+             * value. Not set here: live_start_index (an explicit value makes
+             * FFmpeg start an unfinished EVENT playlist at the live edge
+             * instead of its first segment, skyjet18/FFmpeg #11) and
+             * http_persistent (FFmpeg's default is already 1). */
             av_dict_set(&avio_opts, "recv_buffer_size", "4194304", AV_DICT_DONT_OVERWRITE);
-            av_dict_set(&avio_opts, "live_start_index", "-3", AV_DICT_DONT_OVERWRITE);
             av_dict_set(&avio_opts, "max_reload",       "10", AV_DICT_DONT_OVERWRITE);
-            av_dict_set(&avio_opts, "http_persistent",  "1", AV_DICT_DONT_OVERWRITE);
             av_dict_set(&avio_opts, "http_multiple",    "1", AV_DICT_DONT_OVERWRITE);
 
             /* a large live playlist is reloaded every few seconds and comes
