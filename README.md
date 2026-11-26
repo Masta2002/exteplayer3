@@ -1002,8 +1002,7 @@ source preprocesses to the same code as before.
 | Container/playback | `f<speed>`/`b<speed>` wind forwards and backwards on keyframes, `{"PLAYBACK_TRICK_END":{"dir":1}}` (`-1` backwards) when there is no keyframe beyond the last one; audio after a seek starts with the first video keyframe. |
 
 `exteplayer3_git.bb` builds it for `MACHINE` `dreamone` and `dreamtwo` (the
-define and `output/dream_video.c`), and so do the `aarch64` packages of the
-ipk release workflow.
+define and `output/dream_video.c`).
 
 In this tree the build is only compiled and linked: `tests/run.sh` builds it
 on the host, the receiver behavior was tested in the OE-Alliance tree only.
@@ -1694,10 +1693,6 @@ The version number does not change with every feature: keys added after a releas
 | `PCM_EXPORT_PATH` | FIFO of `-K`, default `/tmp/exteplayer3_pcm_audio.fifo` |
 | `EXTEPLAYER_VIDEO_SOCKET` | `v_c` datagram socket, default `/var/run/video.socket`, `""` off |
 | `EXTEPLAYER_TERM_SOCKET` | stop socket, default `/tmp/.exteplayerterm.socket`, `""` off |
-
-This tree has no prebuilt packages: the OE-Alliance feeds ship the player
-built by the oe-alliance-core recipe. Packages for other images are in
-[skyjet18/exteplayer3](https://github.com/skyjet18/exteplayer3) (`ipk/`, releases).
 
 ### Autotools build (OE-Alliance tree)
 
