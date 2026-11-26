@@ -2,9 +2,9 @@
 <p align="center">Core of movie player for E2 based on the libeplayer using the ffmpeg solution</p>
 
 <p align="center">
-  <a href="https://github.com/skyjet18/exteplayer3"><img alt="Repository size" src="https://img.shields.io/github/repo-size/skyjet18/exteplayer3.svg"></a>
-  <a href="https://visitorbadge.io/status?path=https://github.com/skyjet18/exteplayer3"><img alt="Views" src="https://api.visitorbadge.io/api/visitors?path=https://github.com/skyjet18/exteplayer3&label=Views&countColor=blue&style=flat"></a>
-  <a href="https://visitorbadge.io/status?path=https://github.com/skyjet18/exteplayer3"><img alt="Visitors today" src="https://api.visitorbadge.io/api/daily?path=https://github.com/skyjet18/exteplayer3&label=Visitors%20Today&countColor=blue&style=flat"></a>
+  <a href="https://github.com/oe-alliance/exteplayer3"><img alt="Repository size" src="https://img.shields.io/github/repo-size/oe-alliance/exteplayer3.svg"></a>
+  <a href="https://visitorbadge.io/status?path=https://github.com/oe-alliance/exteplayer3"><img alt="Views" src="https://api.visitorbadge.io/api/visitors?path=https://github.com/oe-alliance/exteplayer3&label=Views&countColor=blue&style=flat"></a>
+  <a href="https://visitorbadge.io/status?path=https://github.com/oe-alliance/exteplayer3"><img alt="Visitors today" src="https://api.visitorbadge.io/api/daily?path=https://github.com/oe-alliance/exteplayer3&label=Visitors%20Today&countColor=blue&style=flat"></a>
 </p>
 
 <div align="center">
@@ -12,53 +12,33 @@
   <tr>
     <td><b>🏗️ Build</b></td>
     <td>
-      <a href="https://github.com/skyjet18/exteplayer3/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/skyjet18/exteplayer3/actions/workflows/tests.yml/badge.svg"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/actions/workflows/static-analysis.yml"><img alt="Static analysis" src="https://github.com/skyjet18/exteplayer3/actions/workflows/static-analysis.yml/badge.svg"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/actions/workflows/sonarcloud.yml"><img alt="SonarCloud" src="https://github.com/skyjet18/exteplayer3/actions/workflows/sonarcloud.yml/badge.svg"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/actions/workflows/ipk-release.yml"><img alt="ipk release" src="https://github.com/skyjet18/exteplayer3/actions/workflows/ipk-release.yml/badge.svg"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/actions/workflows/build.yml"><img alt="Build" src="https://github.com/oe-alliance/exteplayer3/actions/workflows/build.yml/badge.svg"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/actions/workflows/oea-autotools.yml"><img alt="Autotools build" src="https://github.com/oe-alliance/exteplayer3/actions/workflows/oea-autotools.yml/badge.svg"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/oe-alliance/exteplayer3/actions/workflows/tests.yml/badge.svg"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/actions/workflows/static-analysis.yml"><img alt="Static analysis" src="https://github.com/oe-alliance/exteplayer3/actions/workflows/static-analysis.yml/badge.svg"></a>
     </td>
   </tr>
   <tr>
     <td><b>🔍 Code quality</b></td>
     <td>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Quality Gate" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=alert_status"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Reliability" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=reliability_rating"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Security" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=security_rating"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Maintainability" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=sqale_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Quality Gate" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=alert_status"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Reliability" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=reliability_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Security" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=security_rating"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Maintainability" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=sqale_rating"></a>
       <br>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=bugs"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Vulnerabilities" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=vulnerabilities"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Code smells" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=code_smells"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Duplicated lines" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=duplicated_lines_density"></a>
-      <a href="https://sonarcloud.io/summary/new_code?id=skyjet18_exteplayer3"><img alt="Lines of code" src="https://sonarcloud.io/api/project_badges/measure?project=skyjet18_exteplayer3&metric=ncloc"></a>
-    </td>
-  </tr>
-  <tr>
-    <td><b>📦 Releases</b></td>
-    <td>
-      <a href="https://github.com/skyjet18/exteplayer3/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/skyjet18/exteplayer3?filter=v*&label=Latest%20version&color=darkviolet"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/releases/latest"><img alt="Release date" src="https://img.shields.io/github/release-date/skyjet18/exteplayer3?label=From&color=darkviolet"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/skyjet18/exteplayer3/total.svg?label=Downloads"></a>
-      <a href="https://github.com/skyjet18/FFmpeg"><img alt="FFmpeg" src="https://img.shields.io/badge/FFmpeg-6.1%20%7C%209.0-darkgreen.svg"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Bugs" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=bugs"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Vulnerabilities" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=vulnerabilities"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Code smells" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=code_smells"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Duplicated lines" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=duplicated_lines_density"></a>
+      <a href="https://sonarcloud.io/summary/new_code?id=oe-alliance_exteplayer3"><img alt="Lines of code" src="https://sonarcloud.io/api/project_badges/measure?project=oe-alliance_exteplayer3&metric=ncloc"></a>
     </td>
   </tr>
   <tr>
     <td><b>📈 Activity</b></td>
     <td>
-      <a href="https://github.com/skyjet18/exteplayer3/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/skyjet18/exteplayer3"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/commits"><img alt="Commits per year" src="https://img.shields.io/github/commit-activity/y/skyjet18/exteplayer3.svg?label=commits%2Fyear"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/commits"><img alt="Commits per month" src="https://img.shields.io/github/commit-activity/m/skyjet18/exteplayer3.svg?label=commits%2Fmonth"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/commits"><img alt="Commits per week" src="https://img.shields.io/github/commit-activity/w/skyjet18/exteplayer3.svg?label=commits%2Fweek"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/graphs/contributors"><img alt="Contributors" src="https://img.shields.io/github/contributors/skyjet18/exteplayer3?style=flat"></a>
-    </td>
-  </tr>
-  <tr>
-    <td><b>🤝 Community</b></td>
-    <td>
-      <a href="https://github.com/skyjet18/exteplayer3/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/skyjet18/exteplayer3?style=flat"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/forks"><img alt="Forks" src="https://img.shields.io/github/forks/skyjet18/exteplayer3?style=flat"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/issues"><img alt="Issues" src="https://img.shields.io/github/issues/skyjet18/exteplayer3?color=blue&style=flat"></a>
-      <a href="https://github.com/skyjet18/exteplayer3/pulls"><img alt="Pull requests welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/oe-alliance/exteplayer3"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/commits"><img alt="Commits per year" src="https://img.shields.io/github/commit-activity/y/oe-alliance/exteplayer3.svg?label=commits%2Fyear"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/graphs/contributors"><img alt="Contributors" src="https://img.shields.io/github/contributors/oe-alliance/exteplayer3?style=flat"></a>
     </td>
   </tr>
   <tr>
@@ -66,12 +46,28 @@
     <td>
       <a href="#-license"><img alt="License GPL-2.0-or-later" src="https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg"></a>
       <img alt="Platform Enigma2" src="https://img.shields.io/badge/Platform-Enigma2-orange.svg">
-      <img alt="Top language" src="https://img.shields.io/github/languages/top/skyjet18/exteplayer3?style=flat">
-      <img alt="Architectures" src="https://img.shields.io/badge/arch-ARMv7%20%7C%20MIPS%20%7C%20AArch64%20%7C%20SH4-lightgrey.svg">
+      <a href="https://github.com/skyjet18/FFmpeg"><img alt="FFmpeg" src="https://img.shields.io/badge/FFmpeg-6.1%20%7C%209.0-darkgreen.svg"></a>
+      <img alt="Architectures" src="https://img.shields.io/badge/arch-ARMv7%20%7C%20MIPS%20%7C%20AArch64-lightgrey.svg">
     </td>
   </tr>
 </table>
 </div>
+
+> **OE-Alliance tree.** This is the exteplayer3 of the OE-Alliance images. It
+> follows [skyjet18/exteplayer3](https://github.com/skyjet18/exteplayer3) by
+> merging its master with the full history (version 187); player fixes and
+> features go there first. Differences in this tree:
+> - built by the oe-alliance-core recipe with autotools (`autogen.sh`,
+>   `configure`, `make`, see [Autotools build](#autotools-build-oe-alliance-tree)),
+>   against FFmpeg only;
+> - no ipk release workflow and no prebuilt packages (the feeds ship the
+>   player), no SonarCloud workflow (the project `oe-alliance_exteplayer3` is
+>   analysed by SonarCloud's automatic analysis);
+> - HLS options for URLs containing `.m3u` (see
+>   [HTTP input](#-http-input-hls-options-and-stall-limits)).
+>
+> The rest of this file is the documentation of skyjet18/exteplayer3; PR
+> numbers (#…) refer to that repository.
 
 # Changes and notes since version 183 - generated by copilot during development
 
@@ -1699,7 +1695,9 @@ The version number does not change with every feature: keys added after a releas
 | `EXTEPLAYER_VIDEO_SOCKET` | `v_c` datagram socket, default `/var/run/video.socket`, `""` off |
 | `EXTEPLAYER_TERM_SOCKET` | stop socket, default `/tmp/.exteplayerterm.socket`, `""` off |
 
-The prebuilt packages in `ipk/` are of version 183 (see `ipk/README.md`).
+This tree has no prebuilt packages: the OE-Alliance feeds ship the player
+built by the oe-alliance-core recipe. Packages for other images are in
+[skyjet18/exteplayer3](https://github.com/skyjet18/exteplayer3) (`ipk/`, releases).
 
 ### Autotools build (OE-Alliance tree)
 
