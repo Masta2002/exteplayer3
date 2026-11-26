@@ -13,29 +13,11 @@ AM_PROG_CC_C_O
 AC_LANG([C])
 
 # ---------------------------------------------------------------------------
-# Mandatory deps via pkg-config
+# Dependencies: the player uses only FFmpeg and the C library. FFmpeg's own
+# dependencies (OpenSSL, libxml2, librtmp, libbluray, zlib ...) come with its
+# shared libraries.
 # ---------------------------------------------------------------------------
 PKG_CHECK_MODULES([FFMPEG], [libavformat libavcodec libavutil libswresample libswscale])
-PKG_CHECK_MODULES([XML2],   [libxml-2.0])
-PKG_CHECK_MODULES([SSL],    [libssl libcrypto])
-PKG_CHECK_MODULES([BLURAY], [libbluray])
-
-# Optional pc files — fall back to AC_CHECK_LIB so older sysroots without
-# .pc files still work. librtmp ships a .pc on most distros, libudfread does too.
-PKG_CHECK_MODULES([RTMP], [librtmp], [],
-    [AC_CHECK_LIB([rtmp], [RTMP_Alloc], [RTMP_LIBS="-lrtmp"],
-        [AC_MSG_ERROR([librtmp not found])])])
-PKG_CHECK_MODULES([UDFREAD], [libudfread], [],
-    [AC_CHECK_LIB([udfread], [udfread_init], [UDFREAD_LIBS="-ludfread"],
-        [AC_MSG_ERROR([libudfread not found])])])
-
-# zlib / bzip2 / lzma have no canonical .pc on every sysroot — probe symbols.
-AC_CHECK_LIB([z],  [deflate],     [ZLIB_LIBS="-lz"],   [AC_MSG_ERROR([zlib not found])])
-AC_CHECK_LIB([bz2],[BZ2_bzCompress], [BZ2_LIBS="-lbz2"], [AC_MSG_ERROR([libbz2 not found])])
-AC_CHECK_LIB([lzma],[lzma_code],  [LZMA_LIBS="-llzma"], [AC_MSG_ERROR([liblzma not found])])
-AC_SUBST([ZLIB_LIBS])
-AC_SUBST([BZ2_LIBS])
-AC_SUBST([LZMA_LIBS])
 
 # Common system libs
 AC_CHECK_LIB([pthread], [pthread_create], [PTHREAD_LIBS="-lpthread"], [PTHREAD_LIBS=""])
@@ -56,7 +38,6 @@ AC_ARG_ENABLE([dreamnextgen],
     [enable_dreamnextgen=$enableval], [enable_dreamnextgen=no])
 
 if test "x$enable_dreamnextgen" = "xyes"; then
-    PKG_CHECK_MODULES([ALSA], [alsa])
     AC_DEFINE([HAVE_DREAMNEXTGEN], [1], [Build dreamone/dreamtwo backend])
 fi
 AM_CONDITIONAL([HAVE_DREAMNEXTGEN], [test "x$enable_dreamnextgen" = "xyes"])
