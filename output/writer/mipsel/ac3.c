@@ -159,3 +159,13 @@ struct Writer_s WriterAudioEAC3 = {
     NULL,
     &caps_eac3
 };
+
+/* Lossless Dolby frames use the same timed PES writer. The GTX audio
+ * service probes the bitstream and selects PCM or HBR from the menu. */
+static WriterCaps_t caps_truehd = {
+    "truehd", eAudio, "A_TRUEHD", AUDIO_ENCODING_MLP, AUDIOTYPE_AC3, -1
+};
+
+struct Writer_s WriterAudioTrueHD = {
+    &reset, &writeData, NULL, &caps_truehd
+};

@@ -114,6 +114,8 @@ static int32_t writeData(void *_call)
         return 0;
     }
 
+    const stb_type_t stb = GetSTBType();
+    const int dreamPcm = stb == STB_DREAMBOX || stb == STB_GTXCOMBO;
     static uint8_t  PesHeader[PES_MAX_HEADER_SIZE + 22];
     pcmPrivateData_t *pcmPrivateData  = (pcmPrivateData_t*)call->private_data;
     uint8_t *buffer = call->data;
@@ -231,12 +233,12 @@ static int32_t writeData(void *_call)
         size -= cpSize;
 
         uint32_t addHeaderSize = 0;
-        if( STB_DREAMBOX == GetSTBType() )
+        if (dreamPcm)
         {
             addHeaderSize = 4;
         }
         uint32_t headerSize = InsertPesHeader(PesHeader, fixed_buffersize + 4 + addHeaderSize + sizeof(codec_data), MPEG_AUDIO_PES_START_CODE, fixed_buffertimestamp, 0);
-        if( STB_DREAMBOX == GetSTBType() )
+        if (dreamPcm)
         {
             PesHeader[headerSize++] = 0x42; // B
             PesHeader[headerSize++] = 0x43; // C

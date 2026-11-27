@@ -131,7 +131,6 @@ stb_type_t GetSTBType()
 {
     static stb_type_t type = STB_UNKNOWN;
     if (type == STB_UNKNOWN) {
-        struct stat buffer;
         if (access("/proc/stb/tpm/0/serial", F_OK) != -1) {
             type = STB_DREAMBOX;
         }
@@ -146,7 +145,13 @@ stb_type_t GetSTBType()
             type = STB_HISILICON;
         }
         else {
-            type = STB_OTHER;
+            FILE *modelFile = fopen("/proc/stb/info/model", "r");
+            char model[32];
+            const int isGtx = modelFile && fgets(model, sizeof(model), modelFile) &&
+                              (!strcmp(model, "gtxcombo\n") || !strcmp(model, "gtxcombo"));
+            if (modelFile)
+                fclose(modelFile);
+            type = isGtx ? STB_GTXCOMBO : STB_OTHER;
         }
     }
 

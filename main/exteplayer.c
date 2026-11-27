@@ -898,6 +898,8 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
     pcm_audio_export_set(export_pcm);
     if (export_pcm)
     {
+        if (GetSTBType() == STB_GTXCOMBO)
+            truehd_software_decoder_set(1);
         aac_software_decoder_set(1);
         aac_latm_software_decoder_set(1);
         ac3_software_decoder_set(1);
@@ -947,6 +949,7 @@ static void *PlaybackInitThread(PlaybackInitParams_t *params)
 
 int main(int argc, char* argv[])
 {
+    const stb_type_t stbType = GetSTBType();
     pthread_t termThread;
     int isTermThreadStarted = 0;
 
@@ -1032,7 +1035,9 @@ int main(int argc, char* argv[])
     vorbis_software_decoder_set(1);
     opus_software_decoder_set(1);
     amr_software_decoder_set(1);
-    truehd_software_decoder_set(1);
+    /* The GTX audio service handles both TrueHD downmix and HDMI passthrough. */
+    if (stbType != STB_GTXCOMBO)
+        truehd_software_decoder_set(1);
 #endif
 
     ffmpeg_av_dict_set("fake_last_subtitle", "1", 0);
@@ -1100,10 +1105,13 @@ int main(int argc, char* argv[])
      * right in the first packet, fatal for HLS/DASH where codec params
      * arrive in later segments — ffmpeg then reports "unspecified size"
      * for h264 and the AML hw decoder gets no dimensions, no video. */
+    const int gtxDatagram = (!strncmp(playbackFiles.szFirstFile, "udp://", 6) ||
+                             !strncmp(playbackFiles.szFirstFile, "rtp://", 6)) &&
+                            stbType == STB_GTXCOMBO;
     if (strncmp(playbackFiles.szFirstFile, "rtmp",    4) &&
         strncmp(playbackFiles.szFirstFile, "ffrtmp",  6) &&
         strncmp(playbackFiles.szFirstFile, "http://",  7) && /* NOSONAR S5332 */
-        strncmp(playbackFiles.szFirstFile, "https://", 8))
+        strncmp(playbackFiles.szFirstFile, "https://", 8) && !gtxDatagram)
     {
         g_player->playback->noprobe = 1;
     }

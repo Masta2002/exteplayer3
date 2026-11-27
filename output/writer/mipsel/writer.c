@@ -304,6 +304,9 @@ Writer_t* getWriter(char* encoding)
         }
     }
 
+    if (!strcmp(encoding, WriterAudioTrueHD.caps->textEncoding) && GetSTBType() == STB_GTXCOMBO)
+        return &WriterAudioTrueHD;
+
     writer_printf(1, "%s: no writer found for \"%s\"\n", __func__, encoding);
 
     return NULL;
