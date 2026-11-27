@@ -1,7 +1,9 @@
 AC_PREREQ([2.69])
-dnl the version is the one of the EPLAYER3_EXTENDED start message in
-dnl main/exteplayer.c, keep both the same
-AC_INIT([exteplayer3], [187], [oe-alliance])
+dnl the version is EXTEPLAYER3_VERSION of include/version.h (the version of
+dnl the EPLAYER3_EXTENDED start message), read when autoconf runs
+AC_INIT([exteplayer3],
+        m4_esyscmd_s([sed -n 's/^#define EXTEPLAYER3_VERSION \([0-9][0-9]*\).*/\1/p' include/version.h]),
+        [oe-alliance])
 AC_CONFIG_AUX_DIR([build-aux])
 AC_CONFIG_MACRO_DIR([m4])
 
