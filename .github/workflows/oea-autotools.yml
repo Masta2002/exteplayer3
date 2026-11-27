@@ -132,13 +132,12 @@ jobs:
         key: ${{ steps.ff.outputs.key }}
         fail-on-cache-miss: true
 
-    - name: Version of configure.ac and of main/exteplayer.c
+    - name: Version of include/version.h
       run: |
-        ac=$(sed -n 's/^AC_INIT(\[exteplayer3\], \[\([0-9]*\)\].*/\1/p' configure.ac)
-        src=$(grep -A40 'EPLAYER3_EXTENDED' main/exteplayer.c | sed -n 's/.*"}}\\n", *\([0-9][0-9]*\),.*/\1/p' | head -1)
-        echo "configure.ac: $ac, main/exteplayer.c: $src"
-        test -n "$ac" && test "$ac" = "$src"
-        echo "VERSION=$ac" >> "$GITHUB_ENV"
+        v=$(sed -n 's/^#define EXTEPLAYER3_VERSION \([0-9][0-9]*\).*/\1/p' include/version.h)
+        echo "include/version.h: $v"
+        test -n "$v"
+        echo "VERSION=$v" >> "$GITHUB_ENV"
 
     - name: autogen.sh, configure
       run: |
@@ -152,6 +151,7 @@ jobs:
         ./configure $flag CFLAGS="-O2 -g -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion" \
           || { tail -60 config.log; exit 1; }
         cat config.h
+        grep -q "^#define PACKAGE_VERSION \"$VERSION\"" config.h
         if [ "${{ matrix.dng }}" = yes ]; then grep -q '^#define HAVE_DREAMNEXTGEN 1' config.h
         else ! grep -q '^#define HAVE_DREAMNEXTGEN' config.h; fi
         grep -q '^#define HAVE_FLV2MPEG4_CONVERTER 1' config.h
@@ -256,7 +256,8 @@ jobs:
         export PKG_CONFIG_LIBDIR=$SR$PFX/lib/pkgconfig:$SR/usr/lib/pkgconfig:$SR/usr/share/pkgconfig
         Q="timeout -k 10 120 qemu-arm -cpu cortex-a15 -L $SR -E LD_LIBRARY_PATH=$PFX/lib"
         cd ep3
-        ac=$(sed -n 's/^AC_INIT(\[exteplayer3\], \[\([0-9]*\)\].*/\1/p' configure.ac)
+        ac=$(sed -n 's/^#define EXTEPLAYER3_VERSION \([0-9][0-9]*\).*/\1/p' include/version.h)
+        test -n "$ac"
         for dng in no yes; do
           git clean -fdxq
           ./autogen.sh > autogen.log 2>&1 || { cat autogen.log; exit 1; }
