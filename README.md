@@ -118,7 +118,9 @@
 - DASH start audio track: the DASH demuxer exports every audio representation
   as a track of its own, in manifest order. Without `-t` the player no longer
   starts with the first one but with the best one of the same language as the
-  first (the language stays the choice of the front end), close to
+  first (the language stays the choice of the front end; a code of the
+  ISO 639-2 local-use range written as `q` + two-letter code, such as `qde`
+  for a German Dolby track, counts as that code), close to
   `av_find_best_stream()`: first the disposition (not hearing/visually
   impaired, then default), then a track the decoder of the box takes over one
   decoded to PCM or transcoded by the player (software decoding/transcoding
@@ -609,6 +611,22 @@ custom IO and other protocols have no limit. It applies separately to:
   it is the duration of the whole call.
 - Each `av_read_frame()` during playback: duration of the call. The clock
   restarts while paused; time spent writing to the decoders is outside it.
+
+An HTTP(S) open that fails the way a CDN edge in trouble does is tried
+again: a 5xx answer (`AVERROR_HTTP_SERVER_ERROR`), an error page under a
+success status (the probe finds no media: `AVERROR_INVALIDDATA`), a
+connection reset (`ECONNRESET`) or closed before the answer (`AVERROR_EOF`),
+`ETIMEDOUT` or `EAGAIN`. At most three
+attempts in all, after a pause of 0.5 s and then 1 s, with a new format
+context and the same options; no new attempt once the first one started
+more than `-T` (at least 10 s) ago, nor after the stall limit has ended an
+attempt. `q` during an attempt or a pause ends the open at once. Other
+errors (404, 403 ...) and other protocols get one attempt as before. Only the
+error of the last attempt is sent as `FF_ERROR`; with `-L FFMPEG_SILENT:0`
+each retry is logged (`open failed <err> (attempt 1 of 3), trying again`),
+and with `-L FFMPEG_DEBUG_LEVEL:10` an open ended by the interrupt callback
+logs why, once at the end of the open
+(`open interrupted: abortRequested=<0|1> dieNow=<0|1>`).
 
 A stalled open fails like any other open:
 `{"FF_ERROR":{"msg":"Connection timed out","code":-110}}`, a negative
@@ -1940,6 +1958,10 @@ image for the Amiko Viper 4K V20)
   of the first one, TangoCash (here a track for the decoder of the box first,
   then channels and bandwidth):
   [ce94a37](https://github.com/neutrino-images/ni-libstb-hal/commit/ce94a37).
+- The retry of an http(s) open after a transient failure, language codes
+  `qXX` as language `XX` when DASH audio tracks are grouped by language, and
+  the log line of an open stopped by the interrupt callback, TangoCash:
+  [a74f004](https://github.com/neutrino-images/ni-libstb-hal/commit/a74f004).
 - CENC KIDs and keys also as UUID and base64/base64url (ClearKey JSON), see
   [CENC keys per KID](#-cenc-keys-per-kid), TangoCash:
   [0c739c6](https://github.com/neutrino-images/ni-libstb-hal/commit/0c739c6).
