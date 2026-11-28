@@ -34,6 +34,13 @@
     </td>
   </tr>
   <tr>
+    <td><b>📦 Releases</b></td>
+    <td>
+      <a href="https://github.com/oe-alliance/exteplayer3/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/oe-alliance/exteplayer3?filter=v*&label=Latest%20version&color=darkviolet"></a>
+      <a href="https://github.com/oe-alliance/exteplayer3/releases/latest"><img alt="Release date" src="https://img.shields.io/github/release-date/oe-alliance/exteplayer3?label=From&color=darkviolet"></a>
+    </td>
+  </tr>
+  <tr>
     <td><b>📈 Activity</b></td>
     <td>
       <a href="https://github.com/oe-alliance/exteplayer3/commits"><img alt="Last commit" src="https://img.shields.io/github/last-commit/oe-alliance/exteplayer3"></a>
@@ -62,7 +69,10 @@
 >   against FFmpeg only;
 > - no ipk release workflow and no prebuilt packages (the feeds ship the
 >   player), no SonarCloud workflow (the project `oe-alliance_exteplayer3` is
->   analysed by SonarCloud's automatic analysis).
+>   analysed by SonarCloud's automatic analysis);
+> - a new version in `include/version.h` on master gets the tag `v<version>`
+>   and a release with the commits since the previous tag, without packages
+>   (`tag_release.yml`, as in ServiceApp).
 >
 > The player code itself has no OE-A specific changes.
 >
