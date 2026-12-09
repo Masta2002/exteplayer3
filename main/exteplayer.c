@@ -27,6 +27,7 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <time.h>
+#include <ctype.h>
 #include "pcm_export.h"
 #include "ca_bundle.h"
 #include "version.h"
@@ -50,6 +51,7 @@
 #include "misc.h"
 
 #include "debug.h"
+#include <libavutil/avutil.h>
 
 #define DUMP_BOOL(x) 0 == x ? "false"  : "true"
 
@@ -63,8 +65,11 @@ extern void ffmpeg_drm_key_timeout_set(int32_t seconds);
 extern int32_t ffmpeg_drm_key_audio_switch(void);
 extern int32_t ffmpeg_drm_key_stop(void);
 extern int  container_ffmpeg_audio_info_gen(void);
+extern int  container_ffmpeg_audio_info_change_gen(void);
 extern int  container_ffmpeg_subtitle_info_gen(void);
 extern void container_ffmpeg_get_bitrate_bytes(int64_t *video, int64_t *audio);
+extern void container_ffmpeg_get_played_bytes(int64_t pos, int64_t *video, int64_t *audio);
+extern int  container_ffmpeg_read_at_end(void);
 extern int32_t container_ffmpeg_chapters(void (*fn)(void *opaque, int32_t id, const ContainerChapter_t *chapter), void *opaque);
 extern int  container_ffmpeg_audio_live_info(int32_t track_id, int *channels, const char **description,
                                               AudioStreamInfo_t *info);
@@ -180,6 +185,14 @@ void E2iSendMsg(const char *format, ...)
     va_start(args, format);
     vfprintf(stderr, format, args);
     va_end(args);
+    /* the messages in the last lines too, not the answers to the position
+     * and byte counter polls (every second) */
+    if (strncmp(format, "{\"J\"", 4) && strncmp(format, "{\"BR\"", 5))
+    {
+        va_start(args, format);
+        log_ring_addv(format, args);
+        va_end(args);
+    }
 }
 
 /* enigma2 follows the video of players outside its services here, e.g. for
@@ -434,6 +447,209 @@ static volatile sig_atomic_t g_stopSignal = 0;
 static pid_t g_parentPid = 0;
 static sigset_t g_stopSignals;
 
+/* ---- log aids: the start summary, the status line, the last lines ---- */
+
+static void LogReadFirstLine(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    size_t i = 0;
+
+    buf[0] = '\0';
+    if (!f)
+        return;
+    if (!fgets(buf, (int)size, f))
+        buf[0] = '\0';
+    fclose(f);
+    /* cut the line end; the index stays below size */
+    while (i + 1 < size && buf[i] && buf[i] != '\r' && buf[i] != '\n')
+        i++;
+    buf[i] = '\0';
+}
+
+static const char *LogStbName(void)
+{
+    switch (GetSTBType())
+    {
+    case STB_DREAMBOX:   return "dreambox";
+    case STB_VUPLUS:     return "vuplus";
+    case STB_HISILICON:  return "hisilicon";
+    case STB_GTXCOMBO:   return "gtxcombo";
+    case STB_UNKNOWN:    return "unknown";
+    default:             return "other";
+    }
+}
+
+static void LogAppend(char *buf, size_t size, size_t *len, const char *text, size_t n)
+{
+    if (*len + 1 >= size)
+        return;
+    if (n > size - 1 - *len)
+        n = size - 1 - *len;
+    memcpy(buf + *len, text, n);
+    *len += n;
+    buf[*len] = '\0';
+}
+
+/* One line at the start: player and FFmpeg version, box, audio output mode,
+ * the EP3_* environment and the arguments (options as they are, URLs
+ * without their query, other values as "..." - headers, cookies and keys
+ * stay out). In the last lines always, printed with -L LOG_TIME. */
+static void LogStartSummary(int argc, char *argv[])
+{
+    extern char **environ;
+    char model[64], ac3[32], line[1536];
+    size_t len = 0;
+    int i;
+
+    LogReadFirstLine("/proc/stb/info/vumodel", model, sizeof(model));
+    if (!model[0])
+        LogReadFirstLine("/proc/stb/info/model", model, sizeof(model));
+    if (!model[0])
+        LogReadFirstLine("/proc/stb/info/boxtype", model, sizeof(model));
+    LogReadFirstLine("/proc/stb/audio/ac3", ac3, sizeof(ac3));
+    len = (size_t)snprintf(line, sizeof(line), "start: exteplayer3 %d, FFmpeg %s, box %s %s, ac3 %s, env",
+                           EXTEPLAYER3_VERSION, av_version_info(), LogStbName(), model[0] ? model : "-",
+                           ac3[0] ? ac3 : "-");
+    if (len >= sizeof(line))
+        len = sizeof(line) - 1;
+    for (i = 0; environ && environ[i]; i++)
+    {
+        if (!strncmp(environ[i], "EP3_", 4))
+        {
+            LogAppend(line, sizeof(line), &len, " ", 1);
+            LogAppend(line, sizeof(line), &len, environ[i], strlen(environ[i]));
+        }
+    }
+    LogAppend(line, sizeof(line), &len, ", args", 6);
+    for (i = 1; i < argc; i++)
+    {
+        const char *arg = argv[i];
+        LogAppend(line, sizeof(line), &len, " ", 1);
+        if (arg[0] == '-')
+            LogAppend(line, sizeof(line), &len, arg, strcspn(arg, "="));
+        else if (strstr(arg, "://"))
+            LogAppend(line, sizeof(line), &len, arg, strcspn(arg, "?#"));
+        else
+            LogAppend(line, sizeof(line), &len, "...", 3);
+    }
+    log_write(LOG_TIME != 0, "[main] %s\n", line);
+}
+
+/* Every 5 s while playing: position, last PTS read, bytes read of the video
+ * and audio track, paused/seeking. In the last lines always, printed with
+ * -L LOG_TIME. */
+static void LogStatus(void)
+{
+    static int64_t nextMs;
+    struct timespec now;
+    int64_t nowMs, pts = -1, lastPts = -1, vbytes = -1, abytes = -1;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    nowMs = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (nowMs < nextMs || !g_player || !g_player->playback || !g_player->playback->isPlaying)
+        return;
+    nextMs = nowMs + 5000;
+    if (g_player->playback->Command(g_player, PLAYBACK_PTS, &pts) != 0)
+        pts = -1;
+    if (g_player->container && g_player->container->selectedContainer &&
+        g_player->container->selectedContainer->Command(g_player->container, CONTAINER_LAST_PTS, &lastPts) != 0)
+        lastPts = -1;
+    container_ffmpeg_get_bitrate_bytes(&vbytes, &abytes);
+    log_write(LOG_TIME != 0, "[main] status: position %"PRId64" ms, last read %"PRId64" ms, bytes v %"PRId64" a %"PRId64"%s%s\n",
+              pts >= 0 ? pts / 90 : -1, lastPts >= 0 ? lastPts / 90 : -1, vbytes, abytes,
+              g_player->playback->isPaused ? ", paused" : "", g_player->playback->isSeeking ? ", seeking" : "");
+}
+
+/* A stall: the position stands for EP3_STALL_MS (default 2000 ms, 0 = off)
+ * while it plays, after it had run. Not while paused, seeking, switching the
+ * audio, winding or in slow motion, nor at the end of the input, where the
+ * position stands while the decoders play out. Sent as
+ *   {"stall":{"s":1,"ahead":<ms>}}  ahead: data read past the position, -1 unknown
+ *   {"stall":{"s":0,"ms":<ms>,"bytes":<n>}}  how long, bytes read meanwhile
+ * and written to the last lines: no data and nothing ahead is the input,
+ * data read meanwhile with the position standing is the decoder. */
+#define STALL_DEFAULT_MS 2000
+
+static int64_t StallBytes(void)
+{
+    int64_t vbytes = -1, abytes = -1;
+
+    container_ffmpeg_get_bitrate_bytes(&vbytes, &abytes);
+    return (vbytes > 0 ? vbytes : 0) + (abytes > 0 ? abytes : 0);
+}
+
+static void StallEnd(int64_t nowMs, int64_t sinceMs, int64_t bytesAtStart)
+{
+    /* the counters are 32 bit and wrap */
+    int64_t bytes = (StallBytes() - bytesAtStart) & 0xFFFFFFFFLL;
+
+    log_write(LOG_TIME != 0, "[main] stall end after %"PRId64" ms, %"PRId64" bytes read meanwhile\n",
+              nowMs - sinceMs, bytes);
+    E2iSendMsg("{\"stall\":{\"s\":0,\"ms\":%"PRId64",\"bytes\":%"PRId64"}}\n", nowMs - sinceMs, bytes);
+}
+
+static void StallCheck(void)
+{
+    static int limitMs = -1;
+    static int64_t refPts = -1, refMs, stallBytes;
+    static int ran, stalled;
+    PlaybackHandler_t *pb = g_player ? g_player->playback : NULL;
+    struct timespec now;
+    int64_t nowMs, pts = -1;
+
+    if (limitMs < 0)
+    {
+        const char *env = getenv("EP3_STALL_MS");
+        limitMs = env ? atoi(env) : STALL_DEFAULT_MS;
+        if (limitMs < 0)
+            limitMs = 0;
+    }
+    if (!limitMs || !pb)
+        return;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    nowMs = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (!pb->isPlaying || pb->isPaused || pb->isSeeking || pb->isAudioSwitching ||
+        pb->isForwarding || pb->BackWard || pb->SlowMotion || container_ffmpeg_read_at_end() ||
+        pb->Command(g_player, PLAYBACK_PTS, &pts) != 0 || pts < 0)
+    {
+        if (stalled)
+            StallEnd(nowMs, refMs, stallBytes);
+        stalled = 0;
+        refPts = -1; /* the position may jump: start again */
+        return;
+    }
+    if (pts != refPts)
+    {
+        if (refPts >= 0)
+            ran = 1;
+        if (stalled)
+            StallEnd(nowMs, refMs, stallBytes);
+        stalled = 0;
+        refPts = pts;
+        refMs = nowMs;
+        return;
+    }
+    if (ran && !stalled && nowMs - refMs >= limitMs)
+    {
+        int64_t lastPts = -1, ahead = -1;
+
+        if (g_player->container && g_player->container->selectedContainer &&
+            g_player->container->selectedContainer->Command(g_player->container, CONTAINER_LAST_PTS, &lastPts) == 0 &&
+            lastPts >= 0)
+            ahead = lastPts > pts ? (lastPts - pts) / 90 : 0;
+        stalled = 1;
+        stallBytes = StallBytes();
+        log_write(LOG_TIME != 0, "[main] stall: position %"PRId64" ms stands for %"PRId64" ms, read ahead %"PRId64" ms\n",
+                  pts / 90, nowMs - refMs, ahead);
+        E2iSendMsg("{\"stall\":{\"s\":1,\"ahead\":%"PRId64"}}\n", ahead);
+    }
+}
+
+static void LogRingAtExit(void)
+{
+    log_ring_dump("end of the process");
+}
+
 static void StopSignalsBlock(void)
 {
     sigemptyset(&g_stopSignals);
@@ -467,6 +683,7 @@ static void StopSignalExit(int code)
         result = LINUXDVB_FALLBACK_NOT_STARTED;
     printf("DVB cleanup before the exit: %s\n", results[result]);
     fflush(stdout);
+    log_ring_dump("ended after a stop signal");
     _exit(code);
 }
 
@@ -993,13 +1210,17 @@ static int IsByteCounterCommand(const char *cmd)
 }
 
 /* The answer to "BR": the compressed bytes of the selected video and audio
- * track so far, 32 bit and wrapping, -1 for no such track. The format is the
- * one of OpenBH, which ServiceApp reads. */
+ * track played so far (up to the playback position, not as far as the
+ * demuxer has read ahead), 32 bit and wrapping, -1 for no such track. The
+ * format is the one of OpenBH, which ServiceApp reads. */
 static void SendByteCounters(void)
 {
-    int64_t vbytes = -1, abytes = -1;
+    int64_t vbytes = -1, abytes = -1, pos = -1;
 
-    container_ffmpeg_get_bitrate_bytes(&vbytes, &abytes);
+    if (!g_player || !g_player->playback || !g_player->playback->isPlaying ||
+        g_player->playback->Command(g_player, PLAYBACK_PTS, &pos) != 0)
+        pos = -1;
+    container_ffmpeg_get_played_bytes(pos, &vbytes, &abytes);
     E2iSendMsg("{\"BR\":{\"v\":%"PRId64",\"a\":%"PRId64"}}\n", vbytes, abytes);
 }
 
@@ -1018,6 +1239,84 @@ static void Eac3PassthroughRestart(void)
 
     g_player->output->audio->Command(g_player, OUTPUT_SWITCH, (void*)"audio");
     g_player->playback->Command(g_player, PLAYBACK_SEEK, (void*)&sec);
+}
+
+/* Native DD+ (the stream of the file, not transcoded) on the Vu+ Ultimo 4K /
+ * Duo 4K SE: after the start restart the audio still took about 8 s to come,
+ * while a seek a moment later gave it at once. So a second 0 s seek follows
+ * the restart, EAC3_RESEEK_DEFAULT_MS later (EP3_EAC3_RESEEK_MS in the
+ * environment, 0 = none). Transcoded DD+ comes at once, a live stream is not
+ * seeked again. A seek, pause or audio switch of the user cancels it. */
+#define EAC3_RESEEK_DEFAULT_MS 2000
+
+static int64_t eac3ReseekAt = 0; /* CLOCK_MONOTONIC ms, 0 = none */
+
+static int64_t MonotonicMs(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void Eac3ReseekSchedule(void)
+{
+    const char *env = getenv("EP3_EAC3_RESEEK_MS");
+    int ms = env ? atoi(env) : EAC3_RESEEK_DEFAULT_MS;
+    Track_t *track = NULL;
+
+    eac3ReseekAt = 0;
+    if (ms <= 0 || !g_player->playback || g_player->playback->isTSLiveMode || g_player->playback->isDash)
+        return;
+    if (!g_player->manager || !g_player->manager->audio ||
+        g_player->manager->audio->Command(g_player, MANAGER_GET_TRACK, &track) < 0 ||
+        !track || track->transcode || track->inject_as_pcm)
+        return;
+    eac3ReseekAt = MonotonicMs() + ms;
+}
+
+/* A seek, pause, winding or audio switch cancels the second DD+ seek; the
+ * selection of the track that plays already (ServiceApp restores its cached
+ * track right after the start) does not. */
+static int Eac3ReseekCancelledBy(const char *cmd)
+{
+    if ('k' == cmd[0] || 'g' == cmd[0] || 'p' == cmd[0] || 'f' == cmd[0] || 'b' == cmd[0])
+        return 1;
+    if ('a' == cmd[0] && 'i' == cmd[1])
+        return 1;
+    if ('a' == cmd[0] && (isdigit((unsigned char)cmd[1]) || '-' == cmd[1]))
+    {
+        int32_t current = -1;
+
+        if (g_player->manager && g_player->manager->audio &&
+            g_player->manager->audio->Command(g_player, MANAGER_GET, &current) == 0 &&
+            current == atoi(cmd + 1))
+            return 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* 1 when the seek is due (and done), else 0; *waitMs is shortened to it */
+static int Eac3ReseekCheck(int *waitMs)
+{
+    int64_t left;
+    int64_t sec = 0;
+
+    if (!eac3ReseekAt)
+        return 0;
+    left = eac3ReseekAt - MonotonicMs();
+    if (left > 0)
+    {
+        if (left < *waitMs)
+            *waitMs = (int)left;
+        return 0;
+    }
+    eac3ReseekAt = 0;
+    if (g_player->playback && g_player->playback->isPlaying && !g_player->playback->isPaused &&
+        !g_player->playback->isForwarding && !g_player->playback->BackWard)
+        g_player->playback->Command(g_player, PLAYBACK_SEEK, (void*)&sec);
+    return 1;
 }
 
 /* Non-blocking read of a command. The end of a command pipe (or socket)
@@ -1104,6 +1403,41 @@ static void AudioLiveInfo(TrackDescription_t *track)
             track->Description = description;
         }
     }
+}
+
+/* The values of the last a_c without the bit rate, which moves with every
+ * packet. The a_c that comes by itself is sent only when one of them
+ * differs: a value that comes later from the frames can be the one the
+ * codec parameters had already (channels of FLAC or Vorbis). */
+static int               audioInfoOnlyIfChanged = 0;
+static int               audioInfoSent = 0;
+static int               audioInfoSentId = 0;
+static int               audioInfoSentChannels = 0;
+static int               audioInfoSentRate = 0;
+static int               audioInfoSentBits = 0;
+static char              audioInfoSentLayout[sizeof(((AudioStreamInfo_t *)0)->channel_layout)];
+static char              audioInfoSentDesc[64];
+
+static int AudioInfoSentDiffers(const TrackDescription_t *track, const char *desc)
+{
+    return !audioInfoSent
+        || track->Id != audioInfoSentId
+        || track->channels != audioInfoSentChannels
+        || track->audio_info.sample_rate != audioInfoSentRate
+        || track->audio_info.bits_per_sample != audioInfoSentBits
+        || strncmp(track->audio_info.channel_layout, audioInfoSentLayout, sizeof(audioInfoSentLayout))
+        || strncmp(desc, audioInfoSentDesc, sizeof(audioInfoSentDesc));
+}
+
+static void AudioInfoSentStore(const TrackDescription_t *track, const char *desc)
+{
+    audioInfoSent         = 1;
+    audioInfoSentId       = track->Id;
+    audioInfoSentChannels = track->channels;
+    audioInfoSentRate     = track->audio_info.sample_rate;
+    audioInfoSentBits     = track->audio_info.bits_per_sample;
+    snprintf(audioInfoSentLayout, sizeof(audioInfoSentLayout), "%s", track->audio_info.channel_layout);
+    snprintf(audioInfoSentDesc, sizeof(audioInfoSentDesc), "%s", desc);
 }
 
 /* The video track that plays: the stream values of codec parameters that
@@ -1352,7 +1686,12 @@ static int HandleTracks(Manager_t *ptrManager, const PlaybackCmd_t playbackSwitc
                     char info[320];
 
                     AudioLiveInfo(track);
-                    E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\"%s}}\n", argvBuff[0], argvBuff[1], track->Id , enc, name, track->channels, JsonEscape(desc, sizeof(desc), track->Description), title, AudioInfoJson(info, sizeof(info), &track->audio_info));
+                    JsonEscape(desc, sizeof(desc), track->Description);
+                    if (!audioInfoOnlyIfChanged || AudioInfoSentDiffers(track, desc))
+                    {
+                        AudioInfoSentStore(track, desc);
+                        E2iSendMsg("{\"%c_%c\":{\"id\":%d,\"e\":\"%s\",\"n\":\"%s\",\"c\":%d,\"d\":\"%s\",\"t\":\"%s\"%s}}\n", argvBuff[0], argvBuff[1], track->Id , enc, name, track->channels, desc, title, AudioInfoJson(info, sizeof(info), &track->audio_info));
+                    }
                 }
                 else // video
                 {
@@ -1460,6 +1799,7 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
         OPT_START = 0x200, /* --start, not a transcoding option */
         OPT_FORCED_ONLY = 0x201, /* --forced-only, neither */
         OPT_COVER = 0x202, /* --cover, neither */
+        OPT_LOG = 0x203, /* --log, neither */
         OPT_DTS_AC3 = 0x100,
         OPT_TRUEHD_AC3,
         OPT_DTS_EAC3,
@@ -1475,6 +1815,7 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
         {"start",       required_argument, NULL, OPT_START},
         {"forced-only", no_argument, NULL, OPT_FORCED_ONLY},
         {"cover",       required_argument, NULL, OPT_COVER},
+        {"log",         required_argument, NULL, OPT_LOG},
         {"dts-ac3",     no_argument, NULL, OPT_DTS_AC3},
         {"truehd-ac3",  no_argument, NULL, OPT_TRUEHD_AC3},
         {"dts-eac3",    no_argument, NULL, OPT_DTS_EAC3},
@@ -1549,6 +1890,11 @@ static int ParseParams(int argc,char* argv[], PlayFiles_t *playbackFiles, int *p
             {
                 cover_path_set(optarg);
             }
+            break;
+        case OPT_LOG:
+            /* not fatal: the playback does not depend on it */
+            if (log_file_open(optarg) < 0)
+                printf("--log: cannot write to %s\n", optarg);
             break;
         case 'G':
             g_graphic_sub_path = optarg;
@@ -1968,7 +2314,8 @@ int main(int argc, char* argv[])
     int subtitleTrackIdx = -1;
     int pts_check_nr = 0;
     int subtitleListGen = 0;
-    
+    int audioInfoSentGen = 0;
+
     uint32_t linuxDvbBufferSizeMB = 0; 
     
     char argvBuff[256];
@@ -1977,6 +2324,9 @@ int main(int argc, char* argv[])
 
     /* before any thread is started, so that every thread inherits the mask */
     StopSignalsBlock();
+    /* the last lines go to /var/run/exteplayer3_last.log at the end and at a crash */
+    log_ring_install_crash_handler();
+    atexit(LogRingAtExit);
 
     /* inform client that we can handle additional commands */
     /* start: the option --start <seconds> is known */
@@ -1989,6 +2339,8 @@ int main(int argc, char* argv[])
     /* c_l: the chapters (c_l at the open, stdin command cl) */
     /* seekms: gf/gc take seconds with a fraction (gf123.456), ga<seconds> lands at or after */
     /* br: the stdin command BR (byte counters of the selected video and audio track) */
+    /* stall: the message "stall" when the position stands while it plays */
+    /* log: the option --log <file> (and EP3_LOG) is known */
     E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d"
                ",\"start\":1"
                ",\"xcode\":%d"
@@ -2005,6 +2357,8 @@ int main(int argc, char* argv[])
                ",\"c_l\":1"
                ",\"seekms\":1"
                ",\"br\":1"
+               ",\"stall\":1"
+               ",\"log\":1"
                "}}\n", EXTEPLAYER3_VERSION,
                audio_transcode_caps(),
                hls_segment_caps(), ffmpeg_drm_key_caps());
@@ -2066,6 +2420,8 @@ int main(int argc, char* argv[])
         printf("[--forced-only] only forced subtitle cues: flagged PGS pictures, every cue of a forced track of other formats (stdin so1/so0)\n");
         printf("[--cover path] embedded cover of the file (ID3 APIC, FLAC/Ogg picture, MP4 covr, Matroska cover) written\n");
         printf("               as it is to path, message {\"cover\":{\"file\":...}} or {\"cover\":{}} (\"cover\" in EPLAYER3_EXTENDED)\n");
+        printf("[--log file] every log line (debug levels that are on, errors, messages, status lines) also to file,\n");
+        printf("             as it comes, with the seconds since the system start (also EP3_LOG=file)\n");
         printf("[--start seconds] start position, before the first packet (not for live streams; \"start\" in EPLAYER3_EXTENDED)\n");
         printf("[-h headers] set custom HTTP headers \"Name: value\\r\\nName: value\\r\\n\"\n");
         printf("[-u user-agent] set custom http User-Agent header\n");
@@ -2098,6 +2454,16 @@ int main(int argc, char* argv[])
 #endif
 
     ffmpeg_av_dict_set("fake_last_subtitle", "1", 0);
+
+    /* EP3_LOG: as --log, for front ends that cannot pass an option */
+    {
+        const char *logEnv = getenv("EP3_LOG");
+
+        if (!log_file_is_open() && logEnv && logEnv[0] && log_file_open(logEnv) < 0)
+            printf("EP3_LOG: cannot write to %s\n", logEnv);
+    }
+
+    LogStartSummary(argc, argv);
 
     /* FFmpeg 9 verifies https certificates by default. Images
      * whose CA bundle is not where the OpenSSL of the build looks (VTi:
@@ -2287,6 +2653,7 @@ int main(int argc, char* argv[])
         {
             free(g_player);
         }
+        log_ring_add("[main] the open failed (exit code 10)");
         return 10;
     }
     
@@ -2359,19 +2726,50 @@ int main(int argc, char* argv[])
                     subtitleListGen = subtitleInfoGen;
                     HandleTracks(g_player->manager->subtitle, (PlaybackCmd_t)-1, "sl");
                 }
+                /* the values of the audio track that plays have changed or
+                 * come only now (channels and sample rate of AAC in MPEG-TS
+                 * from the frame headers, Atmos, a stream that changes its
+                 * layout): a_c again, without a request. Not for the bit
+                 * rate alone, which moves with every packet. */
+                {
+                    int audioInfoGen = container_ffmpeg_audio_info_change_gen();
+
+                    if (audioInfoGen != audioInfoSentGen)
+                    {
+                        audioInfoSentGen = audioInfoGen;
+                        audioInfoOnlyIfChanged = 1;
+                        HandleTracks(g_player->manager->audio, (PlaybackCmd_t)-1, "ac");
+                        audioInfoOnlyIfChanged = 0;
+                    }
+                }
                 if (2 == eac3Restart)
                 {
                     Eac3PassthroughRestart();
+                    Eac3ReseekSchedule();
                     continue;
                 }
-                /* wait for data - max 1s, 20 ms while a DD+ restart is close */
-                kbhit(1 == eac3Restart ? 20 : 1000);
+                {
+                    /* wait for data - max 1s, 20 ms while a DD+ restart is close */
+                    int waitMs = 1 == eac3Restart ? 20 : 1000;
+
+                    if (Eac3ReseekCheck(&waitMs))
+                        continue;
+                    LogStatus();
+                    StallCheck();
+                    kbhit(waitMs);
+                }
                 continue;
             }
 
             if(0 == argvBuff[0])
             {
                 continue;
+            }
+
+            /* a seek, pause or audio switch of the user: no second DD+ seek */
+            if (eac3ReseekAt && Eac3ReseekCancelledBy(argvBuff))
+            {
+                eac3ReseekAt = 0;
             }
             
             switch(argvBuff[0])
@@ -2701,6 +3099,7 @@ int main(int argc, char* argv[])
              * g_player and FFmpeg: no free, and no exit handlers beside it. */
             fflush(stdout);
             fflush(stderr);
+            log_ring_dump("the play thread had not ended");
             _exit(0);
         }
         free(g_player);

@@ -648,6 +648,15 @@ connection from the end of the stream. The end of the input itself sends no
 `FF_ERROR`, as before; neither does the `-v` live TS mode, which restarts the
 source, nor a stop by `q`.
 
+HTTP(S) inputs are opened with FFmpeg's `reconnect` option, in the `-v` live
+TS mode also with `reconnect_at_eof` and `reconnect_streamed`. Each time
+FFmpeg's http input opens its connection again (its warning
+`Will reconnect at <offset> in <n> second(s)`), the player sends
+`{"reconnect":{"at":<offset>,"delay":<n>}}`, without any debug level, so a
+front end can see it: a server that ignores the byte range starts a
+stream that is not seekable again at byte 0, and the position alone does not
+show that. HLS and DASH segments are http inputs of their own and send it too.
+
 A local input that cannot be opened sends `FF_ERROR` with the error of
 `fopen()` (for example `{"FF_ERROR":{"msg":"No such file or directory","code":-2}}`)
 before `PLAYBACK_OPEN` with a negative `sts` and exit code 10, as inputs that
@@ -1292,6 +1301,16 @@ can be overtaken by the restart's own 0 s seek and lose its target.
 `-L LINUXDVB_DEBUG_LEVEL:10 -L LINUXDVB_SILENT:0` logs
 `DD+ passthrough start, audio restart armed`.
 
+With native E-AC-3 (the stream of the file, not transcoded) the sound still
+took about 8 s to come after that restart, while a seek a moment later gave
+it at once. So the restart is followed by a second 0 s seek 2 s later; it
+only clears the buffers (see the seek clear below), the bypass mode is not
+set again. Not for transcoded DD+ (it comes at once), live TS or DASH. A
+seek, pause, winding or audio switch within these 2 s cancels it; the
+selection of the track that plays already (a front end that restores its
+cached track) does not. `EP3_EAC3_RESEEK_MS` sets the delay in ms, `0` turns
+it off.
+
 Under the same conditions (model and mode, or `EP3_EAC3_RESTART=1`, DASH
 included), setting the DD+ bypass mode again while the decoder runs DD+
 passthrough silences the HDMI output. So once an audio switch (the restart
@@ -1312,9 +1331,14 @@ passthrough mode: `[AUD]: cpfa err` / `!!! audio poll error` every 5 s in the
 kernel log, and some seconds later the picture position jumps back by several
 seconds (Vu+ Uno 4K SE, YouTube 5.1 with separate audio, a pause after the seek
 makes it worse). So the clear of a seek restarts a running AC-3, E-AC-3 or DTS
-decoder the way an audio switch does (stop, bypass mode, play) on every model;
+decoder the way an audio switch does (stop, bypass mode, play);
 `-L LINUXDVB_DEBUG_LEVEL:10` logs `clear: audio decoder restarted`.
 `EP3_CLEAR_RESTART=0` in the environment keeps the clear alone.
+Not for E-AC-3 under the conditions of the DD+ restart above (Ultimo 4K /
+Duo 4K SE with DD+ passthrough, or `EP3_EAC3_RESTART=1`): setting the DD+
+bypass mode again silences the HDMI output there, and the 0 s seek of the DD+
+start restart is such a clear, so a DD+ decoder is only flushed by a clear
+there (Ev0-BH).
 
 ---
 
@@ -1597,6 +1621,7 @@ stdout and ends the player with exit code 1.
 | `--audio-channel left\|stereo\|right` | dual mono channel at the start (`0\|1\|2`, default stereo) |
 | `--start seconds` | start position, see [Start position](#-start-position) |
 | `--cover path` | embedded cover of the file written to `path`, message `cover`, see [Embedded cover](#-embedded-cover) |
+| `--log file` | every log line also to `file` as it comes (also `EP3_LOG`), see [Logs for bug reports](#-logs-for-bug-reports) |
 | `-t index`, `-9 index` | audio and subtitle track switched on at the start, as a position in `a_l` and `s_l` (sent as `ai<index>` and `si<index>`) |
 | `-Q 0\|1\|2`, `-D 0\|1`, `-M WIDTHxHEIGHT` | HLS/DASH quality, default audio only, H.264 resolution limit, see [Adaptive playback](#-adaptive-playback-and-metadata) |
 | `-P id` | program ID of a multi-program stream (also an HLS program) |
@@ -1622,7 +1647,51 @@ stdout and ends the player with exit code 1.
 | `-4 0\|1` | FLV to MPEG-4 Part 2 converter off/on (builds with `HAVE_FLV2MPEG4_CONVERTER`, as the BitBake recipe) |
 | `-C` | no cache of the track lists |
 | `-p value` | nice value of the process |
-| `-L NAME:LEVEL` | debug level, may be repeated, e.g. `-L FFMPEG_DEBUG_LEVEL:10 -L FFMPEG_SILENT:0`; the names are in `tools/debug.c` |
+| `-L NAME:LEVEL` | debug level, may be repeated, e.g. `-L FFMPEG_DEBUG_LEVEL:10 -L FFMPEG_SILENT:0`; the names are in `tools/debug.c`; `-L LOG_TIME:1` / `-L LOG_TIME:2`, see [Logs for bug reports](#-logs-for-bug-reports) |
+
+### 🩺 Logs for bug reports
+
+- **Time of every line:** `-L LOG_TIME:1` starts every debug line with the
+  local time (`HH:MM:SS.mmm`), `-L LOG_TIME:2` with the seconds since the
+  start of the system like the kernel log (`[ 1234.567890]`), so player and
+  driver lines (`dmesg`: `cpfa err`, `AUDIO_*`) can be laid side by side.
+  With `-L AV_DEBUG_LEVEL:40` FFmpeg's own lines get it too: its http and
+  tcp lines then show where the time of a slow segment went (connection,
+  request, segment).
+- **Start summary** (with `LOG_TIME` printed): player and FFmpeg version,
+  box type and model, `/proc/stb/audio/ac3`, the `EP3_*` environment and the
+  arguments (options as they are, URLs without their query, other values as
+  `...`, so headers, cookies and keys stay out).
+- **Status line** every 5 s while playing (with `LOG_TIME` printed):
+  position, last PTS read, bytes read of the video and audio track, paused
+  or seeking.
+- **Stalls:** when the position stands for 2 s while it plays (not paused,
+  seeking, switching the audio, winding, in slow motion or at the end of the
+  input), the line `[main] stall: position ... stands for ... ms, read ahead
+  ... ms` and, when it runs again, `[main] stall end after ... ms, ... bytes
+  read meanwhile`. Nothing read ahead and no bytes meanwhile: the input
+  (network, server); bytes read while the position stood: the decoder or the
+  driver. The same as the message `stall` for front ends;
+  `EP3_STALL_MS=<ms>` sets the 2 s, `0` turns both off.
+- **HTTP errors** and segments that could not be opened, also without any
+  debug level, as one line `{"log":"ffmpeg: HTTP error 403 Forbidden (last
+  opened: https://host/path/seg12.ts)"}` (the URL without its query, the
+  same text at most once in 5 s).
+- **The last lines:** the player keeps its last 200 lines in memory, also
+  of the levels that are off: every error line, every printed debug line,
+  FFmpeg's warnings and errors, its messages (not the `J`/`BR` answers),
+  the start summary and the status lines. They are written to
+  `/var/run/exteplayer3_last.log` (mode 0600, like the video socket in the
+  runtime directory, not in the world-writable `/tmp`) at the end of the process and when a crash
+  signal (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGABRT`) ends it, so a
+  report can carry them without a debug run.
+- **All lines in a file:** `--log <file>` (or `EP3_LOG=<file>` in the
+  environment, for front ends that cannot pass an option) writes the same
+  lines as they come, all of them and not only the last 200, each with the
+  seconds since the system start like the kernel log; a line is cut at 256
+  characters. The file is written anew at every start (mode 0600). With
+  `-L` debug levels their lines go there too; nothing else changes, stdout
+  and stderr stay as they are.
 
 ---
 
@@ -1653,7 +1722,7 @@ track switch or list waits for the reading thread.
 | `s<id>`, `si<index>`, `s-1` | switch subtitles, `-1` off | `{"s_s":{"id":...,"sts":...}}` |
 | `vl`, `vc` | video track list, current video track | `v_l`, `v_c` |
 | `cl` | chapters | `c_l` |
-| `BR` | byte counters for a live bit rate: the compressed bytes the demuxer has read so far for the selected video and audio track (whichever track was selected at the time, for the whole process; a track switch or a seek does not reset them). 32 bit, they wrap at 4 GiB: take the difference of two readings modulo 2^32. `-1` while the stream has had no such track, so also during the open. Only `BR` itself (upper case, nothing after it) | `{"BR":{"v":<bytes>,"a":<bytes>}}` |
+| `BR` | byte counters for a live bit rate: the compressed bytes of the selected video and audio track played so far, that is read up to the playback position (whichever track was selected at the time, for the whole process; a track switch or a seek does not reset them). Not what the demuxer has read: it reads a local file far ahead (a Vu+ took a 40 s file within 5 s), the counters of the read bytes then stood still and gave 0 kbit/s. They stand while paused and never go back. 32 bit, they wrap at 4 GiB: take the difference of two readings modulo 2^32. `-1` while the stream has had no such track, so also during the open. Only `BR` itself (upper case, nothing after it) | `{"BR":{"v":<bytes>,"a":<bytes>}}` |
 | `dk <kid>:<key>`, `dk <kid>:-` | CENC key of a KID, or none; several pairs per line, also keys that were not asked for | `{"DRM_KEY":{"kid":...,"sts":...}}` for an asked KID |
 
 The end of a command pipe acts as `q`, see the notes on stdin above. A
@@ -1673,8 +1742,11 @@ All messages are single lines on stderr.
 | `PLAYBACK_OPEN` | after the open: `OutputName`, `file`, `sts` (negative: failed, exit code 10) |
 | `OUTPUT_OPEN`, `PLAYBACK_PLAY` | start of the playback, then `v_c`, `a_l`, `a_c`, `s_l`, `s_c` (`a_s`, `s_s` with `-t`, `-9`), `c_l` |
 | `FF_ERROR` | `msg`, `code`: open or read error, see [HTTP input](#-http-input-hls-options-and-stall-limits); `"code":-13` with `No key for KID <kid> (video)` before the stop of a video without a key |
+| `reconnect` | `at`, `delay`: FFmpeg's http input opens its connection again at byte `at` after `delay` seconds, see [HTTP input](#-http-input-hls-options-and-stall-limits) |
+| `stall` | `{"stall":{"s":1,"ahead":<ms>}}`: the position stands for 2 s while it plays, `ahead` is what was read past it (`-1` unknown); `{"stall":{"s":0,"ms":<ms>,"bytes":<n>}}`: it runs again (or was paused, seeked, stopped), how long it stood and the bytes read meanwhile. A front end may show a waiting sign with it; see [Logs for bug reports](#-logs-for-bug-reports) |
 | `a_l`, `a_c`, `s_l`, `s_c`, `v_l`, `v_c`, `v_e` | tracks, see [Adaptive playback and metadata](#-adaptive-playback-and-metadata) |
 | | audio `a_l`/`a_c`: `id`, `e`, `n`, `c`, `d`, `t`, `sr`, `br`, `cl`, `bps`; subtitles `s_l`/`s_c`: `id`, `e`, `n`, `f`, `t`; `v_c`: `id`, `e`, `n`, `w`, `h`, `f`, `p`, `an`, `ad`, `hdr`, `pr`, `bd`, `br`, `dv`, `cr`, `tc`; `v_l` entries: `id`, `e`, `n`, `pr`, `bd`, `br`, `dv`, `cr`, `tc` |
+| | `a_c` comes again by itself when the values of the audio track that plays change or come only after the start: channels and sample rate of AAC in MPEG-TS from the ADTS headers (`cl` the default layout of the channel count when the codec parameters have none), Atmos found in E-AC-3, a broadcast that changes its channel count; not for the bit rate alone (`br` moves with every packet, it is in every answer to `ac`) |
 | `c_l` | chapters: `{"c_l":[{"id","s","e","t"}]}` (ms), see [Chapters](#-chapters) |
 | `DRM_KEY_REQ` | `--key-request`: `kid`, `type`, `pssh` (`system`, `data`): a KID without a key, once per KID, see [CENC keys per KID](#-cenc-keys-per-kid) |
 | `DRM_KEY` | `kid`, `sts`: outcome of a request, `0` key, `-1` none (`dk <kid>:-`), `-2` no answer within `--key-timeout` |
@@ -1714,6 +1786,8 @@ default of `0` (`.get(key, 0)`) and test the feature, not the version.
 | `c_l` | `1` | chapters: `c_l` after the track lists, stdin `cl`, see [Chapters](#-chapters) | 187 |
 | `seekms` | `1` | `gc`/`gf` take a fraction of a second (`gf754.321`), `ga<seconds>` lands on the first keyframe at or after the position | 187 |
 | `br` | `1` | stdin `BR` (byte counters of the selected video and audio track, answer `BR`), see [stdin commands](#-stdin-commands); ServiceApp uses it for its live bit rate | after 188 |
+| `stall` | `1` | the message `stall` when the position stands while it plays, see [JSON messages](#-json-messages) | after 188 |
+| `log` | `1` | `--log <file>` and `EP3_LOG`: every log line also to a file, see [Logs for bug reports](#-logs-for-bug-reports) | after 188 |
 
 The version number does not change with every feature: keys added after a release come in builds that still report the previous version (e.g. most keys above came in builds that reported 186 before the release of 187). A front end should therefore test the key, not the version.
 
@@ -1731,6 +1805,9 @@ The number is `EXTEPLAYER3_VERSION` in `include/version.h`; a new version is tha
 | `EP3_DTS_HD_MODE`, `EP3_DTS_PAD` | DTS-HD bypass mode, DTS core-frame padding |
 | `EP3_AC3_48K` | `0`: no AC-3 encoding of AC-3/E-AC-3 that is not at 48 kHz on a Dreambox, see [Optional audio transcoding](#-optional-audio-transcoding) |
 | `EP3_EAC3_RESTART` | DD+ passthrough restart, see [DD+ passthrough restart](#-dd-passthrough-restart-on-vu-ultimo-4k-and-duo-4k-se) |
+| `EP3_EAC3_RESEEK_MS` | second seek after the DD+ passthrough restart (ms, `0` = none), see [DD+ passthrough restart](#-dd-passthrough-restart-on-vu-ultimo-4k-and-duo-4k-se) |
+| `EP3_LOG` | file for every log line, as `--log`, see [Logs for bug reports](#-logs-for-bug-reports) |
+| `EP3_STALL_MS` | position standing this long while it plays is a stall (default `2000`, `0` = off), see [Logs for bug reports](#-logs-for-bug-reports) |
 | `EP3_OUTPUT_PACING_MS` | software playback clock, see [HiSilicon receivers](#-hisilicon-receivers) |
 | `EP3_HISI_AV_SYNC` | HiSilicon only, `1`: hardware A/V sync also for streams that are not DASH, see [HiSilicon receivers](#-hisilicon-receivers) |
 | `EP3_HISI_NO_CLEAR` | HiSilicon only, `1`: no decoder buffer clears at the open and the video start |
@@ -1860,6 +1937,9 @@ also in OpenViX/exteplayer3)
 - DD+ passthrough kept running on a DD+ -> DD+ audio switch (#41), own
   implementation: [02397bd](https://github.com/BlackHole/exteplayer3/commit/02397bd)
   (OpenViX 7f0c56b).
+- DD+ on the Ultimo 4K / Duo 4K SE silent since the decoder restart at a
+  seek clear: the cause and the fix (no restart for DD+ there), his commit
+  in this tree.
 - DTS-HD mode on the Ultimo 4K and Duo 4K SE, the model list (#73):
   [b6213a8](https://github.com/BlackHole/exteplayer3/commit/b6213a8)
   (OpenViX 10e6e62).
@@ -1890,6 +1970,9 @@ also in OpenViX/exteplayer3)
   service, atvcaptain: oe-alliance-core
   [cc473e8](https://github.com/oe-alliance/oe-alliance-core/commit/cc473e8).
   Other receivers are not affected.
+- HLS that starts with a video-only ad (Pluto TV): the audio output is
+  opened when the first audio packet comes, atvcaptain:
+  [0923f8b](https://github.com/oe-alliance/exteplayer3/commit/0923f8b).
 
 **OpenVu** ([OpenVu/exteplayer3](https://github.com/OpenVu/exteplayer3))
 
@@ -1952,6 +2035,9 @@ the DreamOS build; taken over here directly)
 - AC-3 and E-AC-3 that are not at 48 kHz encoded to AC-3 at 48 kHz on a
   Dreambox (`EP3_AC3_48K`):
   [e1eef5a](https://github.com/Blacker91/exteplayer3-dreamos/commit/e1eef5a).
+- MPEG-TS stream_type 0x11 whose codec the short live probe lost is set to
+  AAC LATM (DVB-T2 Prima/Nova via Tvheadend without sound):
+  [409e192](https://github.com/Blacker91/exteplayer3-dreamos/commit/409e192).
 
 **OpenVisionE2 / WXbet** ([OpenVisionE2/exteplayer3](https://github.com/OpenVisionE2/exteplayer3))
 

@@ -136,6 +136,20 @@ static inline void PlayThreadSetRunning(int32_t running)
     __atomic_store_n(&hasPlayThreadStarted, running, __ATOMIC_RELEASE);
 }
 
+/* 1 while the play thread has read to the end and waits for the decoders to
+ * play out what they have: the position stands then without a stall. */
+static int32_t readAtEnd = 0;
+
+static inline void ReadAtEndSet(int32_t atEnd)
+{
+    __atomic_store_n(&readAtEnd, atEnd, __ATOMIC_RELAXED);
+}
+
+int container_ffmpeg_read_at_end(void)
+{
+    return __atomic_load_n(&readAtEnd, __ATOMIC_RELAXED);
+}
+
 static AVFormatContext *avContextTab[IPTV_AV_CONTEXT_MAX_NUM] = {NULL, NULL};
 static int32_t use_custom_io[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
 static AVDictionary *g_avio_opts = NULL;
@@ -426,9 +440,134 @@ static int32_t flv2mpeg4_converter = 0;
 /* MISC Functions                */
 /* ***************************** */
 
-static void ffmpeg_silen_callback(void *avcl, int level, const char *fmt, va_list vl)
+/* A copy of text for a {"log":...} line: the query of every URL left out
+ * (tokens, signatures), quotes and backslashes escaped, no control
+ * characters, the line end taken off. */
+static void ffmpeg_log_note_text(char *out, size_t size, const char *in)
 {
-    return;
+    size_t n = 0;
+    int in_query = 0;
+
+    for (; *in && n + 2 < size; in++)
+    {
+        unsigned char c = (unsigned char)*in;
+        if (in_query)
+        {
+            if (c == ' ' || c == '\'' || c == '"' || c == '\n')
+                in_query = 0;
+            else
+                continue;
+        }
+        if (c == '?' )
+        {
+            in_query = 1;
+            continue;
+        }
+        if (c < 0x20)
+            continue;
+        if (c == '"' || c == '\\')
+            out[n++] = '\\';
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+}
+
+/* libavformat's http protocol is about to open its connection again (option
+ * reconnect, and in the live TS mode reconnect_at_eof / reconnect_streamed):
+ * "Will reconnect at <offset> in <n> second(s)[, error=<text>]." becomes
+ * {"reconnect":{"at":<offset>,"delay":<n>}} on stderr. Front ends see it
+ * without a debug level; a stream that is not seekable and starts again at
+ * byte 0 cannot be told from one that plays on by its PTS alone. */
+static int ffmpeg_log_reconnect(const char *line)
+{
+    const char *text = strstr(line, "Will reconnect at ");
+    unsigned long long at;
+    int delay;
+
+    if (!text || sscanf(text + 18, "%llu in %d", &at, &delay) != 2)
+        return 0;
+    E2iSendMsg("{\"reconnect\":{\"at\":%llu,\"delay\":%d}}\n", at, delay);
+    return 1;
+}
+
+/* An HTTP error or a segment that could not be opened, also without the
+ * debug levels: one {"log":...} line on stdout, with the last URL FFmpeg
+ * opened (without its query). The same text at most once in 5 s. */
+static void ffmpeg_log_note(int level, const char *line)
+{
+    static char opened[256];
+    static char last[512];
+    static int64_t last_ms;
+    char text[512];
+    struct timespec now;
+    int64_t now_ms;
+    const char *start = strstr(line, "Opening '");
+    const char *quote = start ? strchr(start + 9, '\'') : NULL;
+
+    if (level <= AV_LOG_WARNING && ffmpeg_log_reconnect(line))
+        return;
+
+    /* "[hls @ 0x...] Opening '<url>' for reading" */
+    if (quote)
+    {
+        size_t len = (size_t)(quote - (start + 9));
+        if (len >= sizeof(opened))
+            len = sizeof(opened) - 1;
+        memcpy(opened, start + 9, len);
+        opened[len] = '\0';
+        return;
+    }
+    if (level > AV_LOG_WARNING ||
+        !(strstr(line, "HTTP error") || strstr(line, "Failed to open segment") ||
+          strstr(line, "Failed to open fragment") || strstr(line, "Failed to open an initialization section") ||
+          strstr(line, "Unable to open")))
+        return;
+    ffmpeg_log_note_text(text, sizeof(text), line);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (!strcmp(text, last) && now_ms - last_ms < 5000)
+        return;
+    snprintf(last, sizeof(last), "%s", text);
+    last_ms = now_ms;
+    if (opened[0])
+    {
+        char url[300];
+        ffmpeg_log_note_text(url, sizeof(url), opened);
+        printf("{\"log\":\"ffmpeg: %s (last opened: %s)\"}\n", text, url);
+    }
+    else
+        printf("{\"log\":\"ffmpeg: %s\"}\n", text);
+    fflush(stdout);
+}
+
+/* The log callback of FFmpeg:
+ * - with AV_DEBUG_LEVEL its lines up to that level on stderr, as the default
+ *   callback writes them; with -L LOG_TIME each line starts with the time,
+ *   and at the verbose level (40) the http and tcp lines ("Starting
+ *   connection attempt", "Successfully connected", the requests, every
+ *   opened segment) show where the time of a slow segment went;
+ * - its warnings and errors in the ring of the last lines (log_ring_add());
+ * - HTTP errors and segments that could not be opened as {"log":...};
+ * - a new connection of the http input as {"reconnect":...}. */
+static void ffmpeg_log_callback(void *avcl, int level, const char *fmt, va_list vl)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int print_prefix = 1;
+    char line[1024];
+    int line_start;
+    int show = AV_DEBUG_LEVEL > 0 && level <= av_log_get_level();
+
+    if (!show && level > AV_LOG_INFO)
+        return;
+    pthread_mutex_lock(&lock);
+    line_start = print_prefix;
+    av_log_format_line2(avcl, level, fmt, vl, line, sizeof(line), &print_prefix);
+    if (show)
+        fprintf(stderr, "%s%s", line_start ? log_time_prefix() : "", line);
+    if (level <= AV_LOG_WARNING)
+        log_ring_add("ffmpeg: %s", line);
+    ffmpeg_log_note(level, line);
+    pthread_mutex_unlock(&lock);
 }
 
 void sel_program_id_set(const int32_t val)
@@ -788,21 +927,148 @@ static uint32_t bitrate_audio_bytes;
 static int      bitrate_have_video;
 static int      bitrate_have_audio;
 
-static void bitrate_bytes_add(uint32_t *bytes, int *have, int size)
+/* The answer to "BR" is the bytes PLAYED, not read: the demuxer reads a
+ * local file far ahead of the playback (the decoder buffers of a Vu+ took a
+ * 40 s file within 5 s), the read counters then stood still and the front
+ * end measured 0 kbit/s. Each track keeps samples (last read PTS, read
+ * counter), one per 100 ms of PTS; "BR" gives the read counter of the last
+ * sample at or before the playback position. It goes on from its value
+ * across a seek, a jump back of the PTS (a discontinuity) and the samples
+ * that are cut away, and never goes back: the front end takes the
+ * difference of two readings modulo 2^32. */
+#define BITRATE_SAMPLES     2048
+#define BITRATE_SAMPLE_STEP 9000    /* 100 ms at 90 kHz */
+#define BITRATE_JUMP_BACK   90000   /* PTS going back by more: a discontinuity */
+
+typedef struct
 {
-    if (size <= 0)
-        return;
-    __atomic_store_n(bytes, __atomic_load_n(bytes, __ATOMIC_RELAXED) + (uint32_t)size, __ATOMIC_RELAXED);
-    __atomic_store_n(have, 1, __ATOMIC_RELAXED);
+    int64_t  pts;
+    uint32_t bytes;     /* read counter after the packets up to pts */
+} BitrateSample_t;
+
+typedef struct
+{
+    BitrateSample_t sample[BITRATE_SAMPLES];
+    unsigned int    head;   /* oldest sample */
+    unsigned int    count;
+    uint32_t        ref;    /* read counter at the last restart */
+    uint32_t        base;   /* played counter at the last restart */
+    uint32_t        last;   /* played counter last given */
+} BitratePlayed_t;
+
+static BitratePlayed_t bitratePlayed[2]; /* 0 video, 1 audio */
+static pthread_mutex_t bitratePlayedMutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* under bitratePlayedMutex: the samples start again from the read counter */
+static void bitrate_played_restart(BitratePlayed_t *b, uint32_t readBytes)
+{
+    b->head  = 0;
+    b->count = 0;
+    b->ref   = readBytes;
+    b->base  = b->last;
 }
 
-/* -1 for a track the stream has not had (yet) */
+/* the play thread, after a seek: the samples of the old position are void */
+static void bitrate_played_reset(void)
+{
+    pthread_mutex_lock(&bitratePlayedMutex);
+    bitrate_played_restart(&bitratePlayed[0], __atomic_load_n(&bitrate_video_bytes, __ATOMIC_RELAXED));
+    bitrate_played_restart(&bitratePlayed[1], __atomic_load_n(&bitrate_audio_bytes, __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&bitratePlayedMutex);
+}
+
+static void bitrate_played_add(BitratePlayed_t *b, int64_t pts, uint32_t before, uint32_t after)
+{
+    BitrateSample_t *last;
+
+    if (pts < 0)
+        return;
+    pthread_mutex_lock(&bitratePlayedMutex);
+    last = b->count ? &b->sample[(b->head + b->count - 1) % BITRATE_SAMPLES] : NULL;
+    if (last && pts < last->pts - BITRATE_JUMP_BACK)
+    {
+        bitrate_played_restart(b, before);
+        last = NULL;
+    }
+    if (last && pts < last->pts + BITRATE_SAMPLE_STEP)
+    {
+        last->bytes = after;
+    }
+    else
+    {
+        if (b->count == BITRATE_SAMPLES)
+        {
+            b->head = (b->head + 1) % BITRATE_SAMPLES;
+            b->count--;
+        }
+        b->sample[(b->head + b->count) % BITRATE_SAMPLES].pts = pts;
+        b->sample[(b->head + b->count) % BITRATE_SAMPLES].bytes = after;
+        b->count++;
+    }
+    pthread_mutex_unlock(&bitratePlayedMutex);
+}
+
+/* under bitratePlayedMutex: the played counter at the playback position pos
+ * (90 kHz), -1 if unknown (it stands then) */
+static uint32_t bitrate_played_at(BitratePlayed_t *b, int64_t pos)
+{
+    uint32_t value = b->last;
+    unsigned int i;
+
+    if (pos >= 0)
+    {
+        uint32_t readBytes = b->ref;
+
+        for (i = b->count; i > 0; i--)
+        {
+            const BitrateSample_t *s = &b->sample[(b->head + i - 1) % BITRATE_SAMPLES];
+            if (s->pts <= pos)
+            {
+                readBytes = s->bytes;
+                break;
+            }
+        }
+        value = b->base + (readBytes - b->ref);
+        /* never back (modulo 2^32): a position before the samples kept */
+        if ((int32_t)(value - b->last) < 0)
+            value = b->last;
+    }
+    b->last = value;
+    return value;
+}
+
+static void bitrate_bytes_add(uint32_t *bytes, int *have, BitratePlayed_t *played, int size)
+{
+    uint32_t before;
+
+    if (size <= 0)
+        return;
+    before = __atomic_load_n(bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(bytes, before + (uint32_t)size, __ATOMIC_RELAXED);
+    __atomic_store_n(have, 1, __ATOMIC_RELAXED);
+    bitrate_played_add(played, latestPts, before, before + (uint32_t)size);
+}
+
+/* bytes read: -1 for a track the stream has not had (yet) */
 void container_ffmpeg_get_bitrate_bytes(int64_t *video, int64_t *audio)
 {
     *video = __atomic_load_n(&bitrate_have_video, __ATOMIC_RELAXED) ?
              (int64_t)__atomic_load_n(&bitrate_video_bytes, __ATOMIC_RELAXED) : -1;
     *audio = __atomic_load_n(&bitrate_have_audio, __ATOMIC_RELAXED) ?
              (int64_t)__atomic_load_n(&bitrate_audio_bytes, __ATOMIC_RELAXED) : -1;
+}
+
+/* bytes played up to the playback position pos (90 kHz, -1 unknown), the
+ * answer to "BR": -1 for a track the stream has not had (yet) */
+void container_ffmpeg_get_played_bytes(int64_t pos, int64_t *video, int64_t *audio)
+{
+    int haveVideo = __atomic_load_n(&bitrate_have_video, __ATOMIC_RELAXED);
+    int haveAudio = __atomic_load_n(&bitrate_have_audio, __ATOMIC_RELAXED);
+
+    pthread_mutex_lock(&bitratePlayedMutex);
+    *video = haveVideo ? (int64_t)bitrate_played_at(&bitratePlayed[0], pos) : -1;
+    *audio = haveAudio ? (int64_t)bitrate_played_at(&bitratePlayed[1], pos) : -1;
+    pthread_mutex_unlock(&bitratePlayedMutex);
 }
 
 /* HDR type of the selected video stream, HEVC_HDR_*. The play thread finds it
@@ -878,6 +1144,37 @@ static void hevc_hdr_update(Context_t *context, AVStream *stream, const AVPacket
     {
         hevc_hdr_detector_feed(&hevcHdrDetector, packet->data, (size_t)packet->size);
         hevc_hdr_publish(context, hevc_hdr_detector_result(&hevcHdrDetector));
+    }
+}
+
+/* MPEG-TS stream_type 0x11 is AAC in LATM (ISO/IEC 13818-1). FFmpeg with
+ * the LOAS demuxer leaves its codec to probing. With the short analysis of
+ * a live stream the probe of such a track can end inside
+ * avformat_find_stream_info() only at its final flush (one PES packet, score
+ * 25): the probed codec goes to the stream and is then overwritten by the
+ * not updated codec context, codec none, type unknown, for good. The track
+ * is not added and the demuxer hands over whole PES packets of it.
+ * Seen on DVB-T2 Prima (CZ) via TVheadend: main audio 0xfca lost, only the
+ * audio description track 0xfcb played. With the codec set the parser of
+ * FFmpeg splits the PES into LOAS frames as for any LATM track. */
+static void mpegts_latm_codec_fix(AVFormatContext *avContext)
+{
+    uint32_t i;
+    if (!avContext || !avContext->iformat || strcmp(avContext->iformat->name, "mpegts"))
+        return;
+    for (i = 0; i < avContext->nb_streams; i++)
+    {
+        AVStream *stream = avContext->streams[i];
+        AVCodecParameters *par = get_codecpar(stream);
+        if (par->codec_id == AV_CODEC_ID_NONE && par->codec_tag == 0x11 &&
+            (par->codec_type == AVMEDIA_TYPE_UNKNOWN || par->codec_type == AVMEDIA_TYPE_DATA ||
+             par->codec_type == AVMEDIA_TYPE_AUDIO))
+        {
+            par->codec_type = AVMEDIA_TYPE_AUDIO;
+            par->codec_id = AV_CODEC_ID_AAC_LATM;
+            ffmpeg_printf(1, "stream %d (pid 0x%x): MPEG-TS type 0x11 without codec after the probe, set to AAC LATM\n",
+                          stream->index, stream->id);
+        }
     }
 }
 
@@ -1750,6 +2047,26 @@ static void audio_stream_info(AVStream *stream, AudioStreamInfo_t *info)
 #endif
 }
 
+/* The name of the default layout of a channel count ("stereo", "5.1"),
+ * "" if FFmpeg has none */
+static void audio_default_layout(int channels, char *buf, size_t size)
+{
+#if HAVE_CH_LAYOUT
+    AVChannelLayout layout;
+
+    av_channel_layout_default(&layout, channels);
+    if (layout.order == AV_CHANNEL_ORDER_UNSPEC || av_channel_layout_describe(&layout, buf, size) < 0)
+        buf[0] = '\0';
+    av_channel_layout_uninit(&layout);
+#else
+    int64_t layout = av_get_default_channel_layout(channels);
+
+    buf[0] = '\0';
+    if (layout)
+        av_get_channel_layout_string(buf, size, channels, layout);
+#endif
+}
+
 /* Profile and level as ffprobe and media players name them: "High@4.1",
  * "Main 10@5.1"; the profile alone if the level is unknown, "" without a
  * profile. */
@@ -1895,9 +2212,11 @@ static void video_live_reset(void)
 static pthread_mutex_t audio_live_mutex    = PTHREAD_MUTEX_INITIALIZER;
 static int32_t         audio_live_track_id = -1;
 static int             audio_live_channels = 0;   /* of the decoded frames or the passthrough frame headers, 0 = unknown */
+static int             audio_live_rate     = 0;   /* of the passthrough frame headers (ADTS), 0 = unknown */
 static int             audio_live_atmos    = -1;  /* E-AC-3: -1 unknown, 0 no, 1 yes */
 static AudioStreamInfo_t audio_live_stream;       /* of the stream now */
 static int             audio_live_gen      = 0;   /* counts the changes of the values above */
+static int             audio_live_change_gen = 0; /* of them, those of more than the bit rate */
 /* demuxer thread only */
 static unsigned int    audio_live_atmos_pos = 0;
 static unsigned int    audio_live_atmos_neg = 0;
@@ -1911,6 +2230,34 @@ int container_ffmpeg_audio_info_gen(void)
     gen = audio_live_gen;
     pthread_mutex_unlock(&audio_live_mutex);
     return gen;
+}
+
+/* Changes when a value other than the bit rate has changed, which moves
+ * with every packet of a stream that is read: the trigger of a_c without a
+ * request. */
+int container_ffmpeg_audio_info_change_gen(void)
+{
+    int gen;
+
+    pthread_mutex_lock(&audio_live_mutex);
+    gen = audio_live_change_gen;
+    pthread_mutex_unlock(&audio_live_mutex);
+    return gen;
+}
+
+/* under audio_live_mutex: one more change, of more than the bit rate or not */
+static void audio_live_changed(int not_only_bit_rate)
+{
+    ++audio_live_gen;
+    if (not_only_bit_rate)
+        ++audio_live_change_gen;
+}
+
+/* 1 if a and b differ in more than the bit rate */
+static int audio_stream_info_differs(const AudioStreamInfo_t *a, const AudioStreamInfo_t *b)
+{
+    return a->sample_rate != b->sample_rate || a->bits_per_sample != b->bits_per_sample ||
+           strcmp(a->channel_layout, b->channel_layout) != 0;
 }
 
 /* For the audio manager. Returns 0 if track_id is not the track that plays.
@@ -1931,9 +2278,15 @@ int container_ffmpeg_audio_live_info(int32_t track_id, int *channels, const char
         *info        = audio_live_stream;
         *description = audio_live_atmos == 1 ? AUDIO_DESC_EAC3_ATMOS :
                        (audio_live_atmos == 0 ? AUDIO_DESC_EAC3 : NULL);
+        if (info->sample_rate <= 0)
+            info->sample_rate = audio_live_rate;
         ret = 1;
     }
     pthread_mutex_unlock(&audio_live_mutex);
+    /* codec parameters without a layout (MPEG-TS read with little probing):
+     * the default layout of the channel count of the frames */
+    if (ret && !info->channel_layout[0] && *channels > 0)
+        audio_default_layout(*channels, info->channel_layout, sizeof(info->channel_layout));
     return ret;
 }
 
@@ -2109,6 +2462,18 @@ static unsigned int adts_packet_channels(const uint8_t *data, size_t size)
     return config == 7 ? 8 : 0;
 }
 
+/* ADTS header: the sample rate, 0 if not an ADTS frame or no rate */
+static int adts_packet_rate(const uint8_t *data, size_t size)
+{
+    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    unsigned int index;
+
+    if (!data || size < 7 || data[0] != 0xFF || (data[1] & 0xF6) != 0xF0)
+        return 0;
+    index = (data[2] >> 2) & 0x0F;
+    return index < sizeof(rates) / sizeof(rates[0]) ? rates[index] : 0;
+}
+
 /* a change is taken after this many packets in a row with the new count */
 #define AUDIO_HEADER_CHANNELS_CONFIRM 3
 
@@ -2118,6 +2483,7 @@ static unsigned int audio_header_candidate = 0;
 static unsigned int audio_header_count     = 0;
 
 static void audio_live_frame(int32_t track_id, int channels);
+static void audio_live_header_rate(int32_t track_id, int rate);
 
 /* Called for every packet of the audio track that plays when it is passed
  * on to the receiver (not decoded or transcoded here). */
@@ -2129,7 +2495,10 @@ static void audio_live_header_channels(int32_t track_id, AVStream *stream, const
     if (codec_id == AV_CODEC_ID_AC3 || codec_id == AV_CODEC_ID_EAC3)
         channels = ac3_packet_channels(data, size);
     else if (codec_id == AV_CODEC_ID_AAC)
+    {
         channels = adts_packet_channels(data, size);
+        audio_live_header_rate(track_id, adts_packet_rate(data, size));
+    }
 
     if (track_id != audio_header_track_id)
     {
@@ -2169,16 +2538,19 @@ static void audio_live_packet(int32_t track_id, AVStream *stream, const uint8_t 
     {
         audio_live_track_id  = track_id;
         audio_live_channels  = 0;
+        audio_live_rate      = 0;
         audio_live_atmos     = -1;
         audio_live_atmos_pos = 0;
         audio_live_atmos_neg = 0;
         audio_live_stream    = info;
-        ++audio_live_gen;
+        audio_live_changed(1);
     }
     else if (memcmp(&info, &audio_live_stream, sizeof(info)))
     {
+        int more = audio_stream_info_differs(&info, &audio_live_stream);
+
         audio_live_stream    = info;
-        ++audio_live_gen;
+        audio_live_changed(more);
     }
 
     if (is_eac3)
@@ -2207,7 +2579,7 @@ static void audio_live_packet(int32_t track_id, AVStream *stream, const uint8_t 
             changed = 1;
         }
         if (changed)
-            ++audio_live_gen;
+            audio_live_changed(1);
     }
     pthread_mutex_unlock(&audio_live_mutex);
 
@@ -2227,7 +2599,7 @@ static void audio_live_frame(int32_t track_id, int channels)
     {
         old = audio_live_channels;
         audio_live_channels = channels;
-        ++audio_live_gen;
+        audio_live_changed(1);
     }
     else
     {
@@ -2237,6 +2609,19 @@ static void audio_live_frame(int32_t track_id, int channels)
 
     if (channels)
         ffmpeg_printf(10, "audio track %d: %d channels (before: %d)\n", (int)track_id, channels, old);
+}
+
+/* The sample rate of the frame headers of passthrough audio (ADTS), for a
+ * stream whose codec parameters have none (MPEG-TS read with little probing). */
+static void audio_live_header_rate(int32_t track_id, int rate)
+{
+    pthread_mutex_lock(&audio_live_mutex);
+    if (track_id == audio_live_track_id && rate > 0 && rate != audio_live_rate)
+    {
+        audio_live_rate = rate;
+        audio_live_changed(1);
+    }
+    pthread_mutex_unlock(&audio_live_mutex);
 }
 
 static int64_t doCalcPts(int64_t start_time, const AVRational time_base, int64_t pts)
@@ -3499,6 +3884,35 @@ static void FFMPEGThread(Context_t *context)
     {
         ptsClock.base = av_rescale_q(avContextTab[0]->start_time, AV_TIME_BASE_Q, (AVRational){1, 90000});
         ptsClock.base_ready = 1;
+#if LIBAVFORMAT_VERSION_MAJOR >= 63
+        /* FFmpeg 9 counts the start of an audio track after its encoder
+         * priming (initial_padding, 256 samples of E-AC-3 / AC-3 in MKV and
+         * MP4): start_time is 0, the first packets still start before it.
+         * FFmpeg 6 had them in start_time (-5 ms). Without the priming the
+         * first DD+ frame got a negative PTS and went to the decoder without
+         * one, the rest 5 ms earlier than with FFmpeg 6: silent DD+ / Atmos
+         * files on the Vu+ Ultimo 4K. The base goes back by the priming,
+         * the timing of FFmpeg 6. */
+        {
+            unsigned int i;
+            for (i = 0; i < avContextTab[0]->nb_streams; i++)
+            {
+                AVStream *st = avContextTab[0]->streams[i];
+                AVCodecParameters *par = st->codecpar;
+                int64_t first;
+
+                if (par->codec_type != AVMEDIA_TYPE_AUDIO || par->initial_padding <= 0 ||
+                    par->sample_rate <= 0 || st->start_time == AV_NOPTS_VALUE)
+                    continue;
+                /* in the time base of the track, as its packets (MKV: ms) */
+                first = av_rescale_q(st->start_time -
+                                     av_rescale_q(par->initial_padding, (AVRational){1, par->sample_rate}, st->time_base),
+                                     st->time_base, (AVRational){1, 90000});
+                if (first < ptsClock.base)
+                    ptsClock.base = first;
+            }
+        }
+#endif
     }
     if (avContextTab[0])
         ffmpeg_printf(10, "playback timing: duration_us=%"PRId64" start_us=%"PRId64
@@ -3636,6 +4050,7 @@ static void FFMPEGThread(Context_t *context)
     UpdateTracksFn awaitAudio = lateAudioUpdate;
     int startAudio = 0;
     int8_t isWaitingForFinish = 0;
+    ReadAtEndSet(0);
     while ( context && context->playback && context->playback->isPlaying )
     {
         /* When user press PAUSE we call pause on AUDIO and VIDEO decoders,
@@ -3735,6 +4150,8 @@ static void FFMPEGThread(Context_t *context)
         }
         if (do_seek_target_seconds || do_seek_target_bytes)
         {
+            /* "BR": what was read for the old position is not played */
+            bitrate_played_reset();
             /* The read again of a live TS (-v) goes on with its clock: the
              * stream goes on, what is read twice is skipped by its DTS. A
              * reset there put the DTS behind the last one written. */
@@ -3744,6 +4161,7 @@ static void FFMPEGThread(Context_t *context)
                 lastVideoDts = lastAudioDts = -1;
             }
             isWaitingForFinish = 0;
+            ReadAtEndSet(0);
             seek_finish_timeout();
             if (do_seek_target_seconds)
             {
@@ -3907,6 +4325,7 @@ static void FFMPEGThread(Context_t *context)
             seekVideoKeyPts = INVALID_PTS_VALUE;
             seekVideoSkipped = 0;
             isWaitingForFinish = 0;
+            ReadAtEndSet(0);
         }
 #endif
 
@@ -4060,7 +4479,7 @@ static void FFMPEGThread(Context_t *context)
             if (packet_matches_track(videoTrack, cAVIdx,
                                      avContextTab[cAVIdx]->streams[packet.stream_index]))
             {
-                bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, packet.size);
+                bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], packet.size);
                 hevc_hdr_update(context, avContextTab[cAVIdx]->streams[packet.stream_index], &packet);
                 video_live_packet(context, videoTrack, avContextTab[cAVIdx]->streams[packet.stream_index]);
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(56, 34, 100)
@@ -4270,7 +4689,7 @@ static void FFMPEGThread(Context_t *context)
                 uint8_t skipPacket = 0;
                 int64_t mapped_pts;
                 int first_packet = currentAudioPts == -1;
-                bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, packet.size);
+                bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], packet.size);
                 currentAudioPts = audioTrack->pts = pts = calcPts(cAVIdx, stream, packet.pts);
                 mapped_pts = pts;
                 dts = calcDts(cAVIdx, stream, packet.dts);
@@ -4968,6 +5387,7 @@ static void FFMPEGThread(Context_t *context)
             if(!is_finish_timeout() && !context->playback->isTSLiveMode)
             {
                 isWaitingForFinish = 1;
+                ReadAtEndSet(1);
                 update_finish_timeout();
                 releaseMutex(__FILE__, __FUNCTION__,__LINE__);
                 usleep(100000);
@@ -5858,7 +6278,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
                     av_dict_set(&avio_opts, "headers", "\r\n", AV_DICT_APPEND);
                 }
             }
-            av_dict_set(&avio_opts, "headers", "X-DRM-Api-Level: 2\r\n", AV_DICT_APPEND);
+            av_dict_set(&avio_opts, "headers", "X-DRM-Api-Level: 3\r\n", AV_DICT_APPEND);
         }
     }
 
@@ -5976,6 +6396,8 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
         return open_stalled(AVIdx, "stream info");
     }
     read_stall_disarm();
+
+    mpegts_latm_codec_fix(avContextTab[AVIdx]);
 
 #ifdef USE_CUSTOM_IO
     /* opened: from here on the plain read function, as without the wait */
@@ -6347,10 +6769,9 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
     {
         av_log_set_level( AV_DEBUG_LEVEL );
     }
-    else
-    {
-        av_log_set_callback( ffmpeg_silen_callback );
-    }
+    /* without AV_DEBUG_LEVEL nothing of FFmpeg is printed, as before, apart
+     * from the {"log":...} lines of ffmpeg_log_note() */
+    av_log_set_callback(ffmpeg_log_callback);
 
     __atomic_store_n(&context->playback->abortRequested, 0, __ATOMIC_RELEASE);
     int32_t res = container_ffmpeg_init_av_context(context, playFilesNames->szFirstFile, playFilesNames->iFirstFileSize, \
