@@ -2,7 +2,7 @@ name: Tests
 
 # Builds the host player of tests/build.sh and runs the host tests that the
 # README describes under "Native validation", on a normal x86-64 runner,
-# against a native build of the patched FFmpeg of skyjet18/FFmpeg:
+# against a native build of oe-alliance/FFmpeg release/9.0-oe:
 #   - tests/run.sh             the small test programs (ASan / UBSan)
 #   - tests/integration.py     with the normal and with the ASan player
 #   - tests/cover.py           --cover, with the normal and with the ASan player
@@ -53,18 +53,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # the FFmpeg of the prebuilt ipks in ipk/
-          # - ffmpeg: '6.1'
-          #   branch: release/6.1-patched
-          #   configure: --enable-libxml2 --enable-zlib
-          #   libs: -lxml2 -lz
           # with OpenSSL, so the HTTPS tests run as well
           - ffmpeg: '9'
-            branch: release/9.0-patched
+            branch: release/9.0-oe
             configure: --enable-libxml2 --enable-zlib --enable-openssl
             libs: -lxml2 -lz -lssl -lcrypto
     env:
-      FFMPEG_REPO: skyjet18/FFmpeg
+      FFMPEG_REPO: oe-alliance/FFmpeg
       FFMPEG_BRANCH: ${{ matrix.branch }}
       # static libraries, the ffmpeg tool for the generated test media; no
       # library is picked up from the runner by chance (--disable-autodetect)

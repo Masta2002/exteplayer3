@@ -3,11 +3,8 @@ name: Autotools build
 # The autotools build of this tree (autogen.sh, configure, make, as the
 # exteplayer3 recipe of oe-alliance-core does it), with and without
 # --enable-dreamnextgen, against:
-#   - the patched FFmpeg trees of skyjet18/FFmpeg: release/6.1-patched (the
-#     base of ffmpeg-ext) and release/9.0-patched, natively on x86-64 and
-#     cross-compiled for ARM (Vu+ Uno 4K SE, openATV 8.0 feed sysroot, run
-#     under qemu-arm)
-#   - the FFmpeg of Ubuntu 24.04 (what build.yml uses)
+#   the FFmpeg of oe-alliance/FFmpeg, branch release/9.0-oe (the FFmpeg the
+#   images build), natively on x86-64.
 # Each build starts the player without arguments and checks its start
 # message (version of configure.ac, "trick" only with DreamNextGen).
 
@@ -33,14 +30,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - ffmpeg: '6.1'
-            branch: release/6.1-patched
-            configure: --enable-libxml2 --enable-zlib
           - ffmpeg: '9'
-            branch: release/9.0-patched
+            branch: release/9.0-oe
             configure: --enable-libxml2 --enable-zlib --enable-openssl
     env:
-      FFMPEG_REPO: skyjet18/FFmpeg
+      FFMPEG_REPO: oe-alliance/FFmpeg
       FFMPEG_BRANCH: ${{ matrix.branch }}
       FFMPEG_CONFIGURE: --enable-shared --disable-static --disable-doc --disable-programs --disable-debug ${{ matrix.configure }}
       PREFIX: /home/runner/ffmpeg-${{ matrix.ffmpeg }}
@@ -87,18 +81,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ffmpeg: ['6.1', '9', 'distro']
+        ffmpeg: ['9']
         dng: ['no', 'yes']
         include:
           # the same settings as in the job "ffmpeg": the same cache key
-          - ffmpeg: '6.1'
-            branch: release/6.1-patched
-            configure: --enable-libxml2 --enable-zlib
           - ffmpeg: '9'
-            branch: release/9.0-patched
+            branch: release/9.0-oe
             configure: --enable-libxml2 --enable-zlib --enable-openssl
     env:
-      FFMPEG_REPO: skyjet18/FFmpeg
+      FFMPEG_REPO: oe-alliance/FFmpeg
       FFMPEG_BRANCH: ${{ matrix.branch }}
       FFMPEG_CONFIGURE: --enable-shared --disable-static --disable-doc --disable-programs --disable-debug ${{ matrix.configure }}
     steps:
@@ -111,12 +102,8 @@ jobs:
         sudo apt-get install -y -q build-essential pkg-config autoconf automake libtool \
           libxml2-dev libssl-dev libbluray-dev librtmp-dev libudfread-dev libasound2-dev \
           zlib1g-dev libbz2-dev liblzma-dev
-        if [ "${{ matrix.ffmpeg }}" = distro ]; then
-          sudo apt-get install -y -q libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev
-        fi
 
     - name: Cache key of the FFmpeg build
-      if: matrix.ffmpeg != 'distro'
       id: ff
       run: |
         sha=$(git ls-remote "https://github.com/$FFMPEG_REPO" "refs/heads/$FFMPEG_BRANCH" | cut -f1)
@@ -125,7 +112,6 @@ jobs:
         echo "key=ffmpeg-shared-${{ matrix.ffmpeg }}-$sha-$sum" >> "$GITHUB_OUTPUT"
 
     - name: FFmpeg from the cache
-      if: matrix.ffmpeg != 'distro'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: /home/runner/ffmpeg-${{ matrix.ffmpeg }}
@@ -141,9 +127,7 @@ jobs:
 
     - name: autogen.sh, configure
       run: |
-        if [ "${{ matrix.ffmpeg }}" != distro ]; then
-          export PKG_CONFIG_PATH=/home/runner/ffmpeg-${{ matrix.ffmpeg }}/lib/pkgconfig
-        fi
+        export PKG_CONFIG_PATH=/home/runner/ffmpeg-${{ matrix.ffmpeg }}/lib/pkgconfig
         pkg-config --modversion libavformat libavcodec libavutil
         ./autogen.sh
         flag=--disable-dreamnextgen
@@ -168,9 +152,7 @@ jobs:
 
     - name: Start message
       run: |
-        if [ "${{ matrix.ffmpeg }}" != distro ]; then
-          export LD_LIBRARY_PATH=/home/runner/ffmpeg-${{ matrix.ffmpeg }}/lib
-        fi
+        export LD_LIBRARY_PATH=/home/runner/ffmpeg-${{ matrix.ffmpeg }}/lib
         ./exteplayer3 > start.txt 2>&1 < /dev/null || true
         head -3 start.txt
         grep -q "{\"EPLAYER3_EXTENDED\":{\"version\":$VERSION," start.txt
@@ -187,108 +169,3 @@ jobs:
         for f in container/buff_ffmpeg.c container/cc_data.c container/drm_key_ffmpeg.c container/output_pacing.c; do
           tar -tzf exteplayer3-$VERSION.tar.gz | grep -q "/$f\$"
         done
-
-  arm:
-    name: ARM (openATV 8.0 sysroot), FFmpeg ${{ matrix.ffmpeg }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - ffmpeg: '6.1'
-            branch: release/6.1-patched
-          - ffmpeg: '9'
-            branch: release/9.0-patched
-    steps:
-    - name: Check out this repository
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        path: ep3
-
-    # the sysroot, compiler wrapper and FFmpeg cross build of the box build
-    # (feed packages of the image, the image's FFmpeg configure options)
-    - name: Box build scripts
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        repository: Masta2002/exteplayer3
-        ref: ci/ffmpeg9-boxbuild
-        path: boxci
-
-    - name: FFmpeg ${{ matrix.branch }}
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        repository: skyjet18/FFmpeg
-        ref: ${{ matrix.branch }}
-        path: ffsrc
-
-    - name: Install tools
-      run: |
-        sudo apt-get update -q
-        sudo apt-get install -y -q gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qemu-user \
-          pkg-config autoconf automake libtool zstd patchelf openssl
-        B=boxci/.github/boxbuild
-        grep -E '^(FEED|FEED_ARCH)=' $B/pins > pins.new
-        echo "FFMPEG_COMMIT=$(git -C ffsrc rev-parse HEAD)" >> pins.new
-        mv pins.new $B/pins
-        cat $B/pins
-        echo "FFmpeg ${{ matrix.ffmpeg }} for ARM: \`skyjet18/FFmpeg\` \`${{ matrix.branch }}\` at \`$(git -C ffsrc rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
-
-    - name: Sysroot from the feed of the image
-      run: bash boxci/.github/boxbuild/build.sh sysroot
-
-    - name: Compiler against the sysroot
-      run: bash boxci/.github/boxbuild/build.sh toolchain
-
-    - name: FFmpeg for ARM, configured as the image's FFmpeg
-      run: bash boxci/.github/boxbuild/build.sh ffmpeg > ffmpeg-build.log 2>&1 || { tail -100 ffmpeg-build.log; exit 1; }
-
-    - name: exteplayer3 for ARM, with and without DreamNextGen
-      run: |
-        set -eu
-        W=$GITHUB_WORKSPACE
-        SR=$W/sysroot
-        PFX=/opt/ep3ff9
-        BOXCC=$W/tc/boxcc
-        OE_LDFLAGS="-Wl,-O1 -Wl,--hash-style=gnu -Wl,--as-needed -Wl,-z,relro,-z,now"
-        FF_LINK="-L$SR$PFX/lib -Wl,-rpath-link,$SR$PFX/lib"
-        export PKG_CONFIG_SYSROOT_DIR=$SR
-        export PKG_CONFIG_LIBDIR=$SR$PFX/lib/pkgconfig:$SR/usr/lib/pkgconfig:$SR/usr/share/pkgconfig
-        Q="timeout -k 10 120 qemu-arm -cpu cortex-a15 -L $SR -E LD_LIBRARY_PATH=$PFX/lib"
-        cd ep3
-        ac=$(sed -n 's/^#define EXTEPLAYER3_VERSION \([0-9][0-9]*\).*/\1/p' include/version.h)
-        test -n "$ac"
-        for dng in no yes; do
-          git clean -fdxq
-          ./autogen.sh > autogen.log 2>&1 || { cat autogen.log; exit 1; }
-          flag=--disable-dreamnextgen
-          if [ $dng = yes ]; then flag=--enable-dreamnextgen; fi
-          ./configure --build=x86_64-pc-linux-gnu --host=arm-linux-gnueabihf $flag CC="$BOXCC" CFLAGS="-Os -pipe" \
-            LDFLAGS="$OE_LDFLAGS $FF_LINK" > configure-$dng.log 2>&1 || { cat configure-$dng.log; tail -60 config.log; exit 1; }
-          printf '#include <sys/ioctl.h>\n#include <linux/types.h>\n_Static_assert(AUDIO_GET_PTS == 0x80086f13, "AUDIO_GET_PTS");\n' \
-            | "$BOXCC" -include config.h -fsyntax-only -x c -
-          make -j$(nproc) V=1 > ../arm-build-$dng.log 2>&1 || { tail -80 ../arm-build-$dng.log; exit 1; }
-          n=$(grep -c 'warning:' ../arm-build-$dng.log || true)
-          arm-linux-gnueabihf-readelf -hd exteplayer3 | grep -E 'Machine|NEEDED'
-          $Q ./exteplayer3 > ../arm-start-$dng.txt 2>&1 < /dev/null || true
-          head -3 ../arm-start-$dng.txt
-          grep -q "{\"EPLAYER3_EXTENDED\":{\"version\":$ac," ../arm-start-$dng.txt
-          grep -q -- '-Q' ../arm-start-$dng.txt
-          if [ $dng = yes ]; then grep -q '"trick":1' ../arm-start-$dng.txt
-          else ! grep -q '"trick":1' ../arm-start-$dng.txt; fi
-          echo "ARM, FFmpeg ${{ matrix.ffmpeg }}, DreamNextGen $dng: $n warnings, under qemu-arm \`$(grep -o '{"EPLAYER3_EXTENDED.*}' ../arm-start-$dng.txt | head -1)\`" >> "$GITHUB_STEP_SUMMARY"
-        done
-
-    - name: Keep the logs
-      if: ${{ !cancelled() }}
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: arm-logs-ffmpeg-${{ matrix.ffmpeg }}
-        path: |
-          ffmpeg-build.log
-          ffmpeg-configure-line.txt
-          arm-build-*.log
-          arm-start-*.txt
-          ep3/config.log
-        if-no-files-found: ignore
-        retention-days: 14
