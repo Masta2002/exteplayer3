@@ -1246,7 +1246,7 @@ static void transcode_tail_case(int complete, int fail)
     Context_t context = {.playback = &playback, .output = &outputs};
     AVFrame *input = av_frame_alloc();
     uint8_t **samples = NULL;
-    int total, packets_before;
+    int total, packets_before, tail;
 
     assert(input);
     input->sample_rate = 48000;
@@ -1264,6 +1264,7 @@ static void transcode_tail_case(int complete, int fail)
     assert(!AudioTranscoderInit(&state, input));
     state.base_pts = 90000;
     transcode_packets = 0;
+    tail = !!(state.encoder->codec->capabilities & AV_CODEC_CAP_DELAY);
     total = state.encoder->frame_size * (complete ? 4 : 3) + (complete ? 0 : 500);
     assert(av_samples_alloc_array_and_samples(&samples, NULL, state.out_channels,
                                               total, state.encoder->sample_fmt, 0) >= 0);
@@ -1280,8 +1281,10 @@ static void transcode_tail_case(int complete, int fail)
         assert(AudioTranscoderDrain(&state, &context) < 0);
     else {
         assert(!AudioTranscoderDrain(&state, &context));
-        assert(transcode_packets > packets_before);
-        assert(transcode_packets == (complete ? 5 : 4));
+        /* the encoder of FFmpeg 9.1 has the last 256 samples in a packet of
+         * its own, the one of 9.0 leaves them out */
+        assert(transcode_packets == (complete && tail ? 5 : 4));
+        assert(transcode_packets > packets_before || (complete && !tail));
         assert(state.have_output_pts && state.last_output_pts == transcode_last_pts);
     }
     transcode_write_error = 0;
