@@ -69,16 +69,29 @@ static int videofd 	= -1;
 static int audiofd 	= -1;
 
 /*
- * What LinuxDvbStop() still has to do for a device: stop the decoder, which
- * runs (or is held) since the open or its last PLAY, and give the source back
- * to the demux, which the open set to memory. A playback stopped with "q" is
- * stopped by OUTPUT_STOP and then closed by OUTPUT_CLOSE, and the close called
+ * What is still to do for a device: LinuxDvbStop() stops the decoder, which
+ * runs (or is held) since the open or its last PLAY, and LinuxDvbClose()
+ * gives the source back to the demux, which the open set to memory, see
+ * LinuxDvbVideoToDemux(). A playback stopped with "q" is stopped by
+ * OUTPUT_STOP and then closed by OUTPUT_CLOSE, and the close called
  * LinuxDvbStop() again on the stopped decoders. Some Vu+ drivers are reported
  * to crash on that second stop; now every step happens once.
  * Every PLAY sets the running flag again, every STOP clears it.
  */
 static bool videoRunning, audioRunning;
 static bool videoOnMemory, audioOnMemory;
+
+/*
+ * Set by LinuxDvbStop() under LinuxDVBmutex, cleared by the next open of the
+ * device. A stop is the end of the playback (dieNow stays set), so nothing
+ * starts that decoder again: no PLAY, CONTINUE, clear restart or switch. The
+ * FFMPEG thread can still be inside a packet when the stop comes from the
+ * command thread, e.g. in the restart of the video output after a long gap
+ * (OUTPUT_SWITCH): its VIDEO_PLAY after the stop, which gave the source back
+ * to the demux as well then, crashed the Vu+ Solo SE driver, which kept its
+ * lock, and enigma2 hung in the stop of the service. Read under LinuxDVBmutex.
+ */
+static bool videoStopped, audioStopped;
 
 struct DVBApiVideoInfo_s
 {
@@ -142,6 +155,8 @@ bool isBufferedOutput = false;
 /* Set once video with a PTS other than 0 went to the decoder since the last
  * play, stop, flush or clear: from then on a VIDEO_GET_PTS of 0 is no position. */
 static volatile int videoPtsWritten;
+/* The same for the audio decoder, for LinuxDvbDiag(). */
+static volatile int audioDataWritten;
 
 /* The position of a decoder that has run out of data. Vu+ decoders keep
  * counting VIDEO_GET_PTS / AUDIO_GET_PTS with their clock after the last
@@ -195,7 +210,8 @@ typedef struct
     bool restarting;            /* restarted, not seen within the new data yet */
     bool have_min;              /* min holds a PTS written since the restart */
     bool have_reported;
-    bool started;               /* reset by OUTPUT_PLAY, not by a clear */
+    bool started;               /* since OUTPUT_PLAY; a clear ends it once the decoder was inside */
+    bool seek_start;            /* reject a moving pre-seek clock until new data is shown */
     bool have_first;
     unsigned long long max;     /* highest PTS written, 33 bit */
     unsigned long long latch;
@@ -291,6 +307,30 @@ static void PosBoundStart(const char *type)
     pthread_mutex_unlock(&posBoundMutex);
 }
 
+/* A clear (a seek). When the decoder was not seen within the data since the
+ * start, it still answers what the previous playback left: the clear does
+ * not end what PosBoundStart() began. An audio track switch right after the
+ * start (-t) seeks before anything is shown, and the position of the
+ * previous playback was reported until data was written again. */
+static void PosBoundClear(const char *type, bool seek_start)
+{
+    int i;
+
+    pthread_mutex_lock(&posBoundMutex);
+    for (i = 0; i < 2; i++)
+    {
+        PosBound_t *bound = PosBoundOf(type, i);
+        if (bound)
+        {
+            bool started = seek_start || (bound->started && !bound->inside);
+            memset(bound, 0, sizeof(*bound));
+            bound->started = started;
+            bound->seek_start = seek_start;
+        }
+    }
+    pthread_mutex_unlock(&posBoundMutex);
+}
+
 /* The decoder starts again with the data written from now on, which goes
  * on from the data before. */
 static void PosBoundRestart(const char *type)
@@ -306,8 +346,10 @@ static void PosBoundRestart(const char *type)
         if (!bound->have_reported || !bound->inside)
         {
             bool started = bound->started;
+            bool seek_start = bound->seek_start;
             memset(bound, 0, sizeof(*bound));
             bound->started = started;
+            bound->seek_start = seek_start;
             continue;
         }
         /* one more restart before the decoder is back does not extend the wait */
@@ -399,7 +441,7 @@ static unsigned long long PosBoundApply(PosBound_t *bound, unsigned long long pt
         stale = ms < POS_BOUND_START_MS &&
                 ((before > POS_BOUND_CATCH_UP && before < (1ULL << 32)) ||
                  (after < (1ULL << 32) && after > (unsigned long long)ms * 90 + POS_BOUND_CATCH_UP));
-        if (stale && after < (1ULL << 32) &&
+        if (stale && !bound->seek_start && after < (1ULL << 32) &&
             after <= PosBoundAhead(bound->max, bound->first) + POS_BOUND_TOLERANCE &&
             bound->have_raw && pts != bound->raw && PosBoundNotBefore(pts, bound->raw))
         {
@@ -511,6 +553,75 @@ int LinuxDvbStop(Context_t  *context, char * type);
 static int applied_avsync = -1;
 static int timing_after_switch;
 
+static uint32_t DiagNowMs(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+/* VIDEO_GET_PTS, for the requests that come for every packet and every
+ * position. The driver of the GigaBlue UHD Quad 4K Pro is reported (OpenViX)
+ * to wait in it for the first picture, for seconds, and then answers 0: asked
+ * for every packet, the data of that picture reached the decoder late. So
+ * after an answer of 0 that took VIDEO_CLOCK_SLOW_MS the decoder is not asked
+ * again for VIDEO_CLOCK_PAUSE_MS, and while a request hangs like that before
+ * the decoder has shown a picture, no other thread joins it: 0 is the answer
+ * then, as the one of the driver. A driver that answers at once is asked
+ * every time. */
+#define VIDEO_CLOCK_SLOW_MS   100
+#ifndef VIDEO_CLOCK_PAUSE_MS
+#define VIDEO_CLOCK_PAUSE_MS 1000
+#endif
+static uint32_t videoClockAsking; /* ms | 1 when the running request began, 0 none */
+static uint32_t videoClockSlow;   /* ms | 1 of the last slow answer of 0, 0 none */
+static int videoClockSeen;        /* answered other than 0 since the start */
+
+static void LinuxDvbVideoClockStart(void)
+{
+    __atomic_store_n(&videoClockSlow, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&videoClockSeen, 0, __ATOMIC_SEQ_CST);
+}
+
+static int LinuxDvbVideoClock(unsigned long long int *pts)
+{
+    uint32_t now = DiagNowMs(), none = 0;
+    uint32_t slow = __atomic_load_n(&videoClockSlow, __ATOMIC_SEQ_CST);
+    uint32_t asking = __atomic_load_n(&videoClockAsking, __ATOMIC_SEQ_CST);
+    bool mine;
+    int ret, error;
+
+    /* signed: another thread can have stored a later time meanwhile */
+    if ((slow && (int32_t)(now - slow) < VIDEO_CLOCK_PAUSE_MS) ||
+        (asking && !__atomic_load_n(&videoClockSeen, __ATOMIC_SEQ_CST) &&
+         (int32_t)(now - asking) >= VIDEO_CLOCK_SLOW_MS))
+    {
+        *pts = 0;
+        return 0;
+    }
+    mine = __atomic_compare_exchange_n(&videoClockAsking, &none, now | 1, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    ret = ioctl(videofd, VIDEO_GET_PTS, (void*)pts);
+    error = errno;
+    if (mine)
+        __atomic_store_n(&videoClockAsking, 0, __ATOMIC_SEQ_CST);
+    if (ret == 0 && *pts != 0)
+    {
+        __atomic_store_n(&videoClockSeen, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&videoClockSlow, 0, __ATOMIC_SEQ_CST);
+    }
+    else if (ret == 0 && DiagNowMs() - now >= VIDEO_CLOCK_SLOW_MS)
+    {
+        if (!slow)
+            linuxdvb_printf(10, "VIDEO_GET_PTS took %u ms without a position, asked every %d ms\n",
+                            DiagNowMs() - now, VIDEO_CLOCK_PAUSE_MS);
+        __atomic_store_n(&videoClockSlow, DiagNowMs() | 1, __ATOMIC_SEQ_CST);
+    }
+    errno = error;
+    return ret;
+}
+
 static void LinuxDvbTiming(const char *phase)
 {
     unsigned long long pts;
@@ -565,14 +676,14 @@ static int LinuxDvbApplyAVSync(Context_t *context)
 {
     int requested = context && context->playback ? context->playback->AVSync : 0;
     int dash = context && context->playback && context->playback->isDash;
-    int enabled = dash ? requested : 0;
+    int enabled = dash ? requested && context->playback->isAudio && context->playback->isVideo : 0;
     /* EP3_HISI_AV_SYNC=1: the hardware A/V sync of the playback also for
      * streams that are not DASH (OpenVu/exteplayer3 e82045e) */
     if (!dash && LinuxDvbHisiOptIn("EP3_HISI_AV_SYNC"))
         enabled = requested;
 #ifdef HAVE_DREAMNEXTGEN
     /* The Dreambox kernel audio backend also needs sync for non-DASH streams. */
-    enabled = 1;
+    enabled = !dash || (context->playback->isAudio && context->playback->isVideo);
 #else
     /* the trick play writes keyframes only, no audio the video could wait for */
     if (context && context->playback && (context->playback->isForwarding || context->playback->BackWard))
@@ -803,7 +914,7 @@ static int dts_hd_pending;
 static void LinuxDvbDtsHdStart(Context_t *context, const uint8_t *data, size_t size)
 {
     getLinuxDVBMutex();
-    if (dts_hd_pending && audiofd != -1 &&
+    if (dts_hd_pending && audiofd != -1 && !audioStopped &&
         context->playback->isPlaying && !context->playback->isPaused)
     {
         dts_hd_pending = 0;
@@ -892,12 +1003,35 @@ static int LinuxDvbOpenRetryOnBusy(const char *path, int flags)
     } while (1);
 }
 
+/* An open after the stop: a late audio track that the FFMPEG thread opens
+ * while the playback ends. The stop sets dieNow before it takes
+ * LinuxDVBmutex, so under the mutex either the stop has not come yet (the
+ * device opens, the stop flag is cleared, a stop after it sets it again) or
+ * dieNow is set and the device stays closed. */
+static bool LinuxDvbOpenAllowed(bool *stopped)
+{
+    bool allowed;
+    getLinuxDVBMutex();
+    allowed = !PlaybackDieNow(0);
+    if (allowed)
+        *stopped = false;
+    releaseLinuxDVBMutex();
+    if (!allowed)
+        linuxdvb_err("open after stop ignored\n");
+    return allowed;
+}
+
 int LinuxDvbOpen(Context_t  *context __attribute__((unused)), char *type)
 {
     uint8_t video = !strcmp("video", type);
     uint8_t audio = !strcmp("audio", type);
 
     linuxdvb_printf(10, "v%d a%d\n", video, audio);
+
+    if (video && videofd < 0 && !LinuxDvbOpenAllowed(&videoStopped))
+        return cERR_LINUXDVB_ERROR;
+    if (audio && audiofd < 0 && !LinuxDvbOpenAllowed(&audioStopped))
+        return cERR_LINUXDVB_ERROR;
 
     if (video && videofd < 0) 
     {
@@ -979,6 +1113,30 @@ int LinuxDvbOpen(Context_t  *context __attribute__((unused)), char *type)
     return cERR_LINUXDVB_NO_ERROR;
 }
 
+/* Gives the source back to the demux. The driver releases the playpump of the
+ * device with it, so no thread should be in a write or a poll of the device
+ * then: right before the close, not in LinuxDvbStop(). PlaybackStop() stops
+ * the decoders first and waits for the play thread after that, which may
+ * sleep in the driver at that time, waiting for room in a full decoder. The
+ * caller owns LinuxDVBmutex, the device is open. */
+static void LinuxDvbVideoToDemux(void)
+{
+    if (videoOnMemory)
+    {
+        videoOnMemory = false;
+        ioctl(videofd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
+    }
+}
+
+static void LinuxDvbAudioToDemux(void)
+{
+    if (audioOnMemory)
+    {
+        audioOnMemory = false;
+        ioctl(audiofd, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX);
+    }
+}
+
 int LinuxDvbClose(Context_t  *context, char *type)
 {
     uint8_t video = !strcmp("video", type);
@@ -1005,7 +1163,10 @@ int LinuxDvbClose(Context_t  *context, char *type)
         if (videoLeftOpen)
             linuxdvb_err("video device left open: a thread may still be in a poll of the driver\n");
         else
+        {
+            LinuxDvbVideoToDemux();
             close(videofd);
+        }
         videofd = -1;
     }
     if (audio && audiofd != -1)
@@ -1013,7 +1174,10 @@ int LinuxDvbClose(Context_t  *context, char *type)
         if (audioLeftOpen)
             linuxdvb_err("audio device left open: a thread may still be in a poll of the driver\n");
         else
+        {
+            LinuxDvbAudioToDemux();
             close(audiofd);
+        }
         audiofd = -1;
     }
 
@@ -1025,7 +1189,30 @@ int LinuxDvbClose(Context_t  *context, char *type)
  * carries none (H.264 without VUI timing, MPEG-4 part 2, some VC-1) and report
  * it to the front end. Written before VIDEO_SET_STREAMTYPE with the frame rate
  * of the container, the nearest the driver accepts, as gstdvbvideosink and
- * libstbplayer do; a box without the node is left alone. */
+ * libstbplayer do; a box without the node is left alone. The value found there
+ * is written back when the decoder stops, as gstdvbvideosink does: a channel
+ * or a film without a frame rate that comes next would get the one of this
+ * playback. */
+#define FALLBACK_FRAMERATE "/proc/stb/vmpeg/0/fallback_framerate"
+static char savedFallbackFramerate[16]; /* empty: nothing to write back */
+
+/* The caller owns LinuxDVBmutex. */
+static void LinuxDvbRestoreFallbackFramerate(void)
+{
+    FILE *f;
+
+    if (!savedFallbackFramerate[0])
+        return;
+    f = fopen(FALLBACK_FRAMERATE, "w");
+    if (f != NULL)
+    {
+        fputs(savedFallbackFramerate, f);
+        fclose(f);
+        linuxdvb_printf(10, "fallback_framerate back to %s\n", savedFallbackFramerate);
+    }
+    savedFallbackFramerate[0] = '\0';
+}
+
 static void LinuxDvbSetFallbackFramerate(Context_t *context)
 {
     static const uint32_t rates[] = {23976, 24000, 25000, 29970, 30000, 50000, 59940, 60000};
@@ -1045,14 +1232,37 @@ static void LinuxDvbSetFallbackFramerate(Context_t *context)
         if (diff < bestDiff)
             best = rates[i];
     }
-    f = fopen("/proc/stb/vmpeg/0/fallback_framerate", "w");
+    getLinuxDVBMutex();
+    if (videoStopped)
+    {
+        /* this start is ignored, nothing would write the value back */
+        releaseLinuxDVBMutex();
+        return;
+    }
+    if (!savedFallbackFramerate[0])
+    {
+        char found[sizeof(savedFallbackFramerate)] = "";
+
+        f = fopen(FALLBACK_FRAMERATE, "r");
+        if (f != NULL)
+        {
+            if (fgets(found, sizeof(found), f) != NULL)
+                found[strcspn(found, "\r\n")] = '\0';
+            fclose(f);
+        }
+        strcpy(savedFallbackFramerate, found);
+    }
+    f = fopen(FALLBACK_FRAMERATE, "w");
     if (f == NULL)
     {
         linuxdvb_printf(20, "no fallback_framerate: %s\n", strerror(errno));
+        savedFallbackFramerate[0] = '\0';
+        releaseLinuxDVBMutex();
         return;
     }
     fprintf(f, "%u", best);
     fclose(f);
+    releaseLinuxDVBMutex();
     linuxdvb_printf(10, "fallback_framerate %u for %u\n", best, track->frame_rate);
 }
 
@@ -1093,22 +1303,32 @@ int LinuxDvbPlay(Context_t  *context, char *type) {
         }
         free(Encoding);
 
-        videoRunning = true;
-        if (0 != ioctl(videofd, VIDEO_PLAY))
+        bool skipClear = LinuxDvbSkipStartClear();
+        getLinuxDVBMutex();
+        if (videoStopped)
         {
-            linuxdvb_err("VIDEO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
-            ret = cERR_LINUXDVB_ERROR;
+            linuxdvb_err("VIDEO_PLAY after stop ignored\n");
         }
-        
-        if (ioctl(videofd, VIDEO_CONTINUE) == -1)
+        else
         {
-            linuxdvb_err("VIDEO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
-        }
+            videoRunning = true;
+            if (0 != ioctl(videofd, VIDEO_PLAY))
+            {
+                linuxdvb_err("VIDEO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
+                ret = cERR_LINUXDVB_ERROR;
+            }
 
-        if (!LinuxDvbSkipStartClear() && ioctl( videofd, VIDEO_CLEAR_BUFFER) == -1)
-        {
-            linuxdvb_err("VIDEO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+            if (ioctl(videofd, VIDEO_CONTINUE) == -1)
+            {
+                linuxdvb_err("VIDEO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
+            }
+
+            if (!skipClear && ioctl( videofd, VIDEO_CLEAR_BUFFER) == -1)
+            {
+                linuxdvb_err("VIDEO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+            }
         }
+        releaseLinuxDVBMutex();
     }
     if (audio && audiofd != -1) {
         char * Encoding = NULL;
@@ -1165,20 +1385,27 @@ int LinuxDvbPlay(Context_t  *context, char *type) {
             clock_gettime(CLOCK_MONOTONIC, &eac3PlayTime);
             eac3Restart = 1;
         }
-        audioRunning = true;
-        if (ioctl(audiofd, AUDIO_PLAY) < 0)
-        {
-            linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
-            ret = cERR_LINUXDVB_ERROR;
-        }
-
-        if (ioctl(audiofd, AUDIO_CONTINUE) < 0)
-        {
-            linuxdvb_err("AUDIO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
-            ret = cERR_LINUXDVB_ERROR;
-        }
         getLinuxDVBMutex();
-        LinuxDvbRestoreAudioChannel();
+        if (audioStopped)
+        {
+            linuxdvb_err("AUDIO_PLAY after stop ignored\n");
+        }
+        else
+        {
+            audioRunning = true;
+            if (ioctl(audiofd, AUDIO_PLAY) < 0)
+            {
+                linuxdvb_err("AUDIO_PLAY: ERROR %d, %s\n", errno, strerror(errno));
+                ret = cERR_LINUXDVB_ERROR;
+            }
+
+            if (ioctl(audiofd, AUDIO_CONTINUE) < 0)
+            {
+                linuxdvb_err("AUDIO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
+                ret = cERR_LINUXDVB_ERROR;
+            }
+            LinuxDvbRestoreAudioChannel();
+        }
         releaseLinuxDVBMutex();
         free(Encoding);
     }
@@ -1211,11 +1438,8 @@ static int LinuxDvbStopVideoLocked(void)
         ioctl(videofd, VIDEO_SLOWMOTION, 0);
         ioctl(videofd, VIDEO_FAST_FORWARD, 0);
     }
-    if (videoOnMemory)
-    {
-        videoOnMemory = false;
-        ioctl(videofd, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX);
-    }
+    /* also after a start that failed */
+    LinuxDvbRestoreFallbackFramerate();
     return ret;
 }
 
@@ -1243,11 +1467,6 @@ static int LinuxDvbStopAudioLocked(void)
             linuxdvb_err("AUDIO_STOP: ERROR %d, %s\n", errno, strerror(errno));
             ret = cERR_LINUXDVB_ERROR;
         }
-    }
-    if (audioOnMemory)
-    {
-        audioOnMemory = false;
-        ioctl(audiofd, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX);
     }
     eac3Restart = 0;
     eac3Settled = 0;
@@ -1285,6 +1504,13 @@ int LinuxDvbStop(Context_t  *context, char * type)
 
     getLinuxDVBMutex();
 
+    /* also for a device that is not open yet: an open that the FFMPEG
+     * thread has begun before the stop must not start it, see
+     * LinuxDvbOpenAllowed() */
+    if (video)
+        videoStopped = true;
+    if (audio)
+        audioStopped = true;
     if (video && videofd != -1 && LinuxDvbStopVideoLocked() < 0)
         ret = cERR_LINUXDVB_ERROR;
     if (audio && audiofd != -1 && LinuxDvbStopAudioLocked() < 0)
@@ -1296,6 +1522,39 @@ int LinuxDvbStop(Context_t  *context, char * type)
     if (!isBufferedOutput)
         WriterWakeUp();
 
+    return ret;
+}
+
+static int LinuxDvbSuspendMedia(Context_t *context, const char *type)
+{
+    int video = !strcmp(type, "video");
+    int fd = video ? videofd : audiofd;
+    int ret = 0;
+    getLinuxDVBMutex();
+    if (fd >= 0 && (video ? videoRunning : audioRunning))
+    {
+        if (ioctl(fd, video ? VIDEO_STOP : AUDIO_STOP, 0) < 0)
+            ret = cERR_LINUXDVB_ERROR;
+        else if (video)
+            videoRunning = false;
+        else
+            audioRunning = false;
+        if (ioctl(fd, video ? VIDEO_CLEAR_BUFFER : AUDIO_CLEAR_BUFFER, 0) < 0)
+            ret = cERR_LINUXDVB_ERROR;
+        if (ret < 0)
+            linuxdvb_err("suspending %s decoder failed: %s\n", type, strerror(errno));
+    }
+    if (!video)
+    {
+        eac3Restart = eac3Settled = 0;
+        currentAudioBypass = -1;
+    }
+    if (audiofd >= 0 && LinuxDvbApplyAVSync(context) < 0)
+        ret = cERR_LINUXDVB_ERROR;
+    releaseLinuxDVBMutex();
+    if (video)
+        LinuxDvbEventThreadPause(true);
+    PosBoundReset((char *)type);
     return ret;
 }
 
@@ -1338,7 +1597,9 @@ int LinuxDvbContinue(Context_t  *context __attribute__((unused)), char * type) {
 
     linuxdvb_printf(10, "v%d a%d\n", video, audio);
 
-    if (video && videofd != -1)
+    getLinuxDVBMutex();
+
+    if (video && videofd != -1 && !videoStopped)
     {
         if (ioctl(videofd, VIDEO_CONTINUE, NULL) == -1)
         {
@@ -1346,8 +1607,8 @@ int LinuxDvbContinue(Context_t  *context __attribute__((unused)), char * type) {
             ret = cERR_LINUXDVB_ERROR;
         }
     }
-    
-    if (audio && audiofd != -1)
+
+    if (audio && audiofd != -1 && !audioStopped)
     {
         if (ioctl(audiofd, AUDIO_CONTINUE, NULL) == -1)
         {
@@ -1355,7 +1616,9 @@ int LinuxDvbContinue(Context_t  *context __attribute__((unused)), char * type) {
             ret = cERR_LINUXDVB_ERROR;
         }
     }
-    
+
+    releaseLinuxDVBMutex();
+
     if (isBufferedOutput)
         LinuxDvbBuffResume(context);
     else
@@ -1499,15 +1762,16 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
         }
         getLinuxDVBMutex();
 
+        /* after the stop the buffers are cleared and no decoder restarts */
         if (video && videofd != -1)
         {
-            if (ioctl(videofd, VIDEO_CLEAR_BUFFER) == -1)
+            if (!videoStopped && ioctl(videofd, VIDEO_CLEAR_BUFFER) == -1)
             {
                 linuxdvb_err("VIDEO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
                 ret = cERR_LINUXDVB_ERROR;
             }
         }
-        else if (audio && audiofd != -1) 
+        else if (audio && audiofd != -1 && !audioStopped)
         {
             if (ioctl(audiofd, AUDIO_CLEAR_BUFFER) == -1)
             {
@@ -1546,7 +1810,13 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
                     }
                     LinuxDvbRestoreAudioChannel();
                 }
-                else if (writer && audioRunning && LinuxDvbClearRestartsDecoder(writer->caps->dvbStreamType, eac3Box))
+                /* On HiSilicon DASH, stopping a running E-AC-3 decoder on
+                 * seek can leave its clock stuck after PLAY. */
+                else if (writer && audioRunning &&
+                         !(context->playback && context->playback->isDash &&
+                           GetSTBType() == STB_HISILICON &&
+                           writer->caps->dvbStreamType == AUDIOTYPE_AC3_PLUS) &&
+                         LinuxDvbClearRestartsDecoder(writer->caps->dvbStreamType, eac3Box))
                 {
                     /* AC-3, E-AC-3 and DTS can go to the HDMI output as a
                      * bitstream. After a backward seek, a clear alone leaves the
@@ -1597,17 +1867,20 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
 int LinuxDvbPts(Context_t  *context __attribute__((unused)), unsigned long long int* pts) {
     int32_t ret = cERR_LINUXDVB_ERROR;
     int zeroVideoPts = 0;
+    int useVideo = !(context && context->playback && context->playback->isDash &&
+                     !context->playback->isVideo);
     /* not sCURRENT_PTS: the command, play and live sync threads ask at once */
     unsigned long long int current = 0;
 
     linuxdvb_printf(50, "\n");
 
     // GET_PTS is immutable call, so it can be done in parallel to other requests
-    if (videofd > -1 && !ioctl(videofd, VIDEO_GET_PTS, (void*)&current))
+    if (useVideo && videofd > -1 && !LinuxDvbVideoClock(&current))
     {
         ret = cERR_LINUXDVB_NO_ERROR;
         /* front ends ask for the position all the time, also when no more data is written */
-        LinuxDvbVideoInfoPoll(context, current);
+        if (context)
+            LinuxDvbVideoInfoPoll(context, current);
         /* Some Broadcom drivers answer VIDEO_GET_PTS with 0 for the whole
          * memory-source session, or until the decoder runs again. After video
          * with a PTS was written, 0 is no position: the audio decoder's PTS is
@@ -1617,7 +1890,7 @@ int LinuxDvbPts(Context_t  *context __attribute__((unused)), unsigned long long 
         if (!zeroVideoPts)
             current = PosBoundApply(&videoPosBound, current);
     }
-    else if (videofd > -1)
+    else if (useVideo && videofd > -1)
     {
         linuxdvb_err("VIDEO_GET_PTS: ERROR %d, %s\n", errno, strerror(errno));
     }
@@ -1689,7 +1962,14 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
             (void)LinuxDvbDtsHdModeUsable();
         getLinuxDVBMutex();
 
-        if (audio && audiofd != -1) {
+        if ((video && videoStopped) || (audio && audioStopped))
+        {
+            linuxdvb_err("output switch after stop ignored (v%d a%d)\n", video, audio);
+            if (context->playback->isDash)
+                ret = cERR_LINUXDVB_ERROR;
+        }
+
+        if (audio && audiofd != -1 && !audioStopped) {
             char * Encoding = NULL;
             if (context && context->manager && context->manager->audio) {
                 context->manager->audio->Command(context, MANAGER_GETENCODING, &Encoding);
@@ -1709,13 +1989,25 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
                  * start (eac3Settled == 0) still takes the full restart below,
                  * which is what un-sticks that first start. */
                 if (writer && AUDIOTYPE_AC3_PLUS == writer->caps->dvbStreamType &&
-                    AUDIOTYPE_AC3_PLUS == currentAudioBypass && eac3Settled && eac3Box)
+                    AUDIOTYPE_AC3_PLUS == currentAudioBypass &&
+                    ((eac3Settled && eac3Box) || context->playback->isDash))
                 {
                     linuxdvb_printf(10, "DD+ -> DD+ switch: flush only, decoder kept running\n");
                     if (ioctl(audiofd, AUDIO_CLEAR_BUFFER) == -1)
+                    {
                         linuxdvb_err("AUDIO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
-                    if (context->playback->isDash && writer->reset)
-                        writer->reset();
+                        if (context->playback->isDash)
+                        {
+                            ret = cERR_LINUXDVB_ERROR;
+                            goto audio_switch_done;
+                        }
+                    }
+                    if (context->playback->isDash && writer->reset && writer->reset() < 0)
+                    {
+                        linuxdvb_err("failed to reset DASH audio writer\n");
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto audio_switch_done;
+                    }
                     eac3Restart = 0;
                     goto audio_switch_done;
                 }
@@ -1723,6 +2015,36 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
                 /* a switch is the restart the DD+ start was waiting for */
                 eac3Restart = 0;
 
+                /* HiSilicon can change the bypass while running. Stopping
+                 * its audio decoder here can leave its PTS stuck after PLAY. */
+                if (context->playback->isDash && audioRunning && writer &&
+                    GetSTBType() == STB_HISILICON)
+                {
+                    if (ioctl(audiofd, AUDIO_CLEAR_BUFFER) < 0)
+                    {
+                        linuxdvb_err("AUDIO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto audio_switch_done;
+                    }
+                    if (writer->reset && writer->reset() < 0)
+                    {
+                        linuxdvb_err("failed to reset DASH audio writer\n");
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto audio_switch_done;
+                    }
+                    ret = ioctl(audiofd, AUDIO_SET_BYPASS_MODE,
+                                LinuxDvbMapBypassMode(writer->caps->dvbStreamType, true));
+                    if (ret < 0)
+                        ret = ioctl(audiofd, AUDIO_SET_BYPASS_MODE,
+                                    LinuxDvbMapBypassMode(writer->caps->dvbStreamType, false));
+                    if (ret < 0)
+                    {
+                        linuxdvb_err("AUDIO_SET_BYPASS_MODE: ERROR %d, %s\n", errno, strerror(errno));
+                        goto audio_switch_done;
+                    }
+                    currentAudioBypass = writer->caps->dvbStreamType;
+                    goto audio_switch_done;
+                }
                 /* a DASH switch that fails below leaves the decoder stopped */
                 audioRunning = false;
                 if (ioctl(audiofd, AUDIO_STOP ,NULL) == -1)
@@ -1799,6 +2121,12 @@ int LinuxDvbSwitch(Context_t  *context, char *type)
                 }
                 else
                 {
+                    if (context->playback->isDash && !context->playback->isPaused &&
+                        ioctl(audiofd, AUDIO_CONTINUE, NULL) < 0)
+                    {
+                        linuxdvb_err("AUDIO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
+                        ret = cERR_LINUXDVB_ERROR;
+                    }
                     /* the new codec can reset the left/right selection */
                     LinuxDvbRestoreAudioChannel();
                     /* AUDIO_PLAY starts the decoder: hold it again while the
@@ -1815,7 +2143,7 @@ audio_switch_done:
                 linuxdvb_printf(20, "no context for Audio\n");
         }
 
-        if (video && videofd != -1) {
+        if (video && videofd != -1 && !videoStopped) {
             char * Encoding = NULL;
             if (context && context->manager && context->manager->video) {
                 context->manager->video->Command(context, MANAGER_GETENCODING, &Encoding);
@@ -1823,11 +2151,22 @@ audio_switch_done:
                 if (ioctl(videofd, VIDEO_STOP ,NULL) == -1)
                 {
                     linuxdvb_err("VIDEO_STOP: ERROR %d, %s\n", errno, strerror(errno));
+                    if (context->playback->isDash)
+                    {
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto video_switch_done;
+                    }
                 }
+                videoRunning = false;
 
                 if (ioctl(videofd, VIDEO_CLEAR_BUFFER) == -1)
                 {
                     linuxdvb_err("VIDEO_CLEAR_BUFFER: ERROR %d, %s\n", errno, strerror(errno));
+                    if (context->playback->isDash)
+                    {
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto video_switch_done;
+                    }
                 }
 
                 linuxdvb_printf(10, "V %s\n", Encoding);
@@ -1837,18 +2176,29 @@ audio_switch_done:
                 if (writer == NULL)
                 {
                     linuxdvb_err("cannot found writer for encoding %s using default\n", Encoding);
+                    if (context->playback->isDash)
+                    {
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto video_switch_done;
+                    }
                 } 
                 else
                 {
                     linuxdvb_printf(10, "found writer %s for encoding %s\n", writer->caps->name, Encoding);
                     /* the restarted decoder needs the codec data again */
-                    if (writer->reset)
-                        writer->reset();
+                    if (writer->reset && writer->reset() < 0 && context->playback->isDash)
+                    {
+                        linuxdvb_err("failed to reset DASH video writer\n");
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto video_switch_done;
+                    }
                     ret = ioctl( videofd, VIDEO_SET_STREAMTYPE, LinuxDvbMapStreamType(writer->caps->dvbStreamType, true));
                     if (ret < 0) ret = ioctl( videofd, VIDEO_SET_STREAMTYPE, LinuxDvbMapStreamType(writer->caps->dvbStreamType, false));
                     if (ret < 0)
                     {
                         linuxdvb_err("VIDEO_SET_STREAMTYPE: ERROR %d, %s\n", errno, strerror(errno));
+                        if (context->playback->isDash)
+                            goto video_switch_done;
                         /* only logged, the decoder is restarted all the same */
                         ret = 0;
                     }
@@ -1861,7 +2211,26 @@ audio_switch_done:
                      * return an error here and stop the playback mode
                      */
                     linuxdvb_err("VIDEO_PLAY:ERROR %d, %s\n", errno, strerror(errno));
+                    if (context->playback->isDash)
+                    {
+                        videoRunning = false;
+                        ret = cERR_LINUXDVB_ERROR;
+                        goto video_switch_done;
+                    }
                 }
+                if (context->playback->isDash && !context->playback->isPaused &&
+                    ioctl(videofd, VIDEO_CONTINUE, NULL) < 0)
+                {
+                    linuxdvb_err("VIDEO_CONTINUE: ERROR %d, %s\n", errno, strerror(errno));
+                    ret = cERR_LINUXDVB_ERROR;
+                }
+                if (context->playback->isDash && context->playback->isPaused &&
+                    ioctl(videofd, VIDEO_FREEZE, NULL) < 0)
+                {
+                    linuxdvb_err("VIDEO_FREEZE: ERROR %d, %s\n", errno, strerror(errno));
+                    ret = cERR_LINUXDVB_ERROR;
+                }
+video_switch_done:
                 free(Encoding);
             }
             else
@@ -2063,7 +2432,7 @@ static bool LinuxDvbUpdateVideoInfo(bool event, const unsigned long long *knownP
     {
         pts = *knownPts;
     }
-    else if (ioctl(videofd, VIDEO_GET_PTS, (void*)&pts) == -1)
+    else if (LinuxDvbVideoClock(&pts) == -1)
     {
         linuxdvb_printf(10, "video info: VIDEO_GET_PTS: %s\n", strerror(errno));
         if (event)
@@ -2526,6 +2895,8 @@ static int LinuxDvbFallbackWork(void)
         {
             found++;
             LinuxDvbStopAudioLocked();
+            if (!audioLeftOpen)
+                LinuxDvbAudioToDemux();
             if (!LinuxDvbFallbackRelease(&audiofd, audioLeftOpen))
                 skipped++;
         }
@@ -2551,6 +2922,8 @@ static int LinuxDvbFallbackWork(void)
             if (videofd != -1)
             {
                 LinuxDvbStopVideoLocked();
+                if (!videoLeftOpen)
+                    LinuxDvbVideoToDemux();
                 if (!LinuxDvbFallbackRelease(&videofd, videoLeftOpen))
                     skipped++;
             }
@@ -2664,14 +3037,6 @@ static volatile int32_t diagWriteDev;
 static volatile uint32_t diagWriteStartMs;
 static volatile uint32_t diagWriteTotalMs[3];
 
-static uint32_t DiagNowMs(void)
-{
-    struct timespec now;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint32_t)((uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
-}
-
 static void DiagWriteBegin(int dev)
 {
     diagWriteStartMs = DiagNowMs();
@@ -2692,10 +3057,13 @@ void LinuxDvbDiag(LinuxDvbDiag_t *diag)
     unsigned long long int pts;
 
     diag->videoPts = diag->audioPts = -1;
-    /* the raw decoder clocks, without the bounds of LinuxDvbPts() */
-    if (videofd >= 0 && !ioctl(videofd, VIDEO_GET_PTS, (void*)&pts))
+    /* the raw decoder clocks, without the bounds of LinuxDvbPts(). Asked for
+     * every packet (lead_limit.c), so only once the decoder has got data: one
+     * without data has no clock, and a driver can write an error line to the
+     * kernel log for each such request. */
+    if (videofd >= 0 && videoPtsWritten && !LinuxDvbVideoClock(&pts))
         diag->videoPts = (int64_t)pts;
-    if (audiofd >= 0 && !ioctl(audiofd, AUDIO_GET_PTS, (void*)&pts))
+    if (audiofd >= 0 && audioDataWritten && !ioctl(audiofd, AUDIO_GET_PTS, (void*)&pts))
         diag->audioPts = (int64_t)pts;
     diag->writeDev = __atomic_load_n(&diagWriteDev, __ATOMIC_ACQUIRE);
     diag->writeMs = diag->writeDev ? (int64_t)(uint32_t)(DiagNowMs() - diagWriteStartMs) : 0;
@@ -2875,6 +3243,10 @@ static int Write(void  *_context, void *_out)
             if (res >= 0)
             {
                 PosBoundWritten(&audioPosBound, out->pts);
+                if (res > 0)
+                {
+                    audioDataWritten = 1;
+                }
             }
 
             if (res >= 0 && AUDIOTYPE_AC3_PLUS == writer->caps->dvbStreamType)
@@ -2952,12 +3324,16 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         PosBoundReset((char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
+        audioDataWritten = 0;
         break;
     }
     case OUTPUT_PLAY: {	// 4
         PosBoundStart((char*)argument);
+        if (!strcmp("video", (char*)argument))
+            LinuxDvbVideoClockStart();
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
+        audioDataWritten = 0;
         ret = LinuxDvbPlay(context, (char*)argument);
         if (!strcmp("video", (char*)argument))
             LinuxDvbEventThreadPause(false);
@@ -2971,6 +3347,7 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         PosBoundReset((char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
+        audioDataWritten = 0;
         break;
     }
     case OUTPUT_FLUSH: {
@@ -2979,6 +3356,7 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         PosBoundReset((char*)argument);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
+        audioDataWritten = 0;
         break;
     }
     case OUTPUT_PAUSE: {
@@ -3001,9 +3379,12 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         reset(context, (char*)argument);
         ret = LinuxDvbClear(context, (char*)argument);
         reset(context, (char*)argument);
-        PosBoundReset((char*)argument);
+        PosBoundClear((char*)argument, context && context->playback &&
+                      context->playback->isDash && argument &&
+                      !strcmp((char *)argument, "video") && GetSTBType() == STB_HISILICON);
         sCURRENT_PTS = 0;
         videoPtsWritten = 0;
+        audioDataWritten = 0;
         break;
     }
     case OUTPUT_PTS: {
@@ -3021,6 +3402,13 @@ static int Command(void  *_context, OutputCmd_t command, void * argument) {
         PosBoundRestart((char*)argument);
         break;
     }
+    case OUTPUT_DRAIN: {
+        ret = isBufferedOutput ? LinuxDvbBuffDrain(context, argument) : 0;
+        break;
+    }
+    case OUTPUT_SUSPEND_MEDIA:
+        ret = LinuxDvbSuspendMedia(context, argument);
+        break;
     case OUTPUT_SLOWMOTION: {
         return LinuxDvbSlowMotion(context, (char*)argument);
     }

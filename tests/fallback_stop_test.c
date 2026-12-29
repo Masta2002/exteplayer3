@@ -184,6 +184,7 @@ int32_t LinuxDvbBuffClose(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlush(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlushAudio(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffResume(Context_t *context) { (void)context; return 0; }
+int32_t LinuxDvbBuffDrain(Context_t *context, const char *type) { (void)context; (void)type; return 0; }
 void WriterWakeUp(void) {}
 int32_t LinuxDvbBuffSetSize(const uint32_t size) { (void)size; return 0; }
 uint32_t LinuxDvbBuffGetSize(void) { return 0; }
@@ -351,7 +352,7 @@ static void lock_kept(void)
 }
 
 /* A device the normal stop has left open (-b: the buffering thread still in
- * a write of the driver): stopped, not released. */
+ * a write of the driver): stopped, not released, its source left alone. */
 static void left_open(void)
 {
     long ms;
@@ -361,6 +362,7 @@ static void left_open(void)
     assert(fallback(&ms) == LINUXDVB_FALLBACK_PARTIAL);
     assert(count(AUDIO_FD, AUDIO_STOP) == 1);
     assert(count(AUDIO_FD, RELEASED) == 0 && count(AUDIO_FD, CLOSED) == 0);
+    assert(count(AUDIO_FD, AUDIO_SELECT_SOURCE) == 0);
     assert(audiofd == AUDIO_FD);
     stopped_and_released(VIDEO_FD, VIDEO_CLEAR_BUFFER, VIDEO_STOP, VIDEO_SELECT_SOURCE);
 }
@@ -409,18 +411,17 @@ static void event_thread_long_poll(void)
     stopped_and_released(AUDIO_FD, AUDIO_CLEAR_BUFFER, AUDIO_STOP, AUDIO_SELECT_SOURCE);
 }
 
-/* (d) The normal stop ("q", a single signal, the end of the file) is the one
- * of before: the same requests in the same order, closed with close(), no
- * /dev/null. */
+/* (d) The normal stop ("q", a single signal, the end of the file): the stop
+ * leaves the source alone, the close gives it back to the demux right before
+ * close(), no /dev/null. */
 static void normal_stop(void)
 {
     static const struct request expected[] = {
         {VIDEO_FD, VIDEO_CLEAR_BUFFER, -1}, {VIDEO_FD, VIDEO_STOP, -1},
         {VIDEO_FD, VIDEO_SLOWMOTION, -1}, {VIDEO_FD, VIDEO_FAST_FORWARD, -1},
-        {VIDEO_FD, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX},
         {AUDIO_FD, AUDIO_CLEAR_BUFFER, -1}, {AUDIO_FD, AUDIO_STOP, -1},
-        {AUDIO_FD, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX},
-        {VIDEO_FD, CLOSED, -1}, {AUDIO_FD, CLOSED, -1},
+        {VIDEO_FD, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX}, {VIDEO_FD, CLOSED, -1},
+        {AUDIO_FD, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX}, {AUDIO_FD, CLOSED, -1},
     };
     size_t i;
     start();

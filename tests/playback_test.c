@@ -1,11 +1,29 @@
 #include <assert.h>
 #include "../playback/playback.c"
+#include "pts_clock.h"
+
+/* the pause timeout of main/exteplayer.c */
+void set_pause_timeout(uint8_t pause)
+{
+    (void)pause;
+}
+
+void container_ffmpeg_audio_preference(int32_t id)
+{
+    (void)id;
+}
 
 static int64_t position, captured;
 static int selected, clears, switches, seek_error;
 static int sync_error, plays;
 static int clear_error, seek_calls, dash_seek;
+/* CONTAINER_SEEK_ABS_MS: calls, target, isPaused at the last one */
+static int abs_seeks, abs_paused;
+static int64_t abs_ms;
 static void *stamp_before_clear;
+/* PlaybackLastContinue() and isPaused when the output got OUTPUT_CONTINUE */
+static int64_t continue_time;
+static int continue_paused;
 
 static int manager_command(void *opaque, ManagerCmd_t command, void *argument)
 {
@@ -42,6 +60,10 @@ static int output_command(void *opaque, OutputCmd_t command, void *argument)
         return sync_error;
     else if (command == OUTPUT_PLAY)
         plays++;
+    else if (command == OUTPUT_CONTINUE) {
+        continue_time = PlaybackLastContinue();
+        continue_paused = context->playback->isPaused;
+    }
     return 0;
 }
 
@@ -54,6 +76,18 @@ static int container_command(void *opaque, ContainerCmd_t command, void *argumen
         seek_calls++;
         captured = position;
         return seek_error;
+    }
+    if (command == CONTAINER_SEEK_ABS_MS) {
+        abs_seeks++;
+        abs_ms = *(int64_t *)argument;
+        abs_paused = context->playback->isPaused;
+        return 0;
+    }
+    /* in a pause the container notes the position, the seek is refused */
+    if (command == CONTAINER_SWITCH_AUDIO && context->playback->isPaused) {
+        context->playback->seekOnContinue = 1;
+        context->playback->seekOnContinuePts = position;
+        return 0;
     }
     /* live DASH switches without a seek, static DASH like the rest */
     if (command == CONTAINER_SWITCH_AUDIO)
@@ -139,6 +173,9 @@ int main(void)
         stamp_before_clear = playback.stamp;
         assert(!PlaybackSwitchAudio(&context, &track)); /* Same track: no reset. */
         assert(clears == 4 && switches == 3 && playback.stamp == stamp_before_clear);
+        track = -1; /* not in the list: the selected track plays on */
+        assert(PlaybackSwitchAudio(&context, &track) < 0 && selected == 1);
+        assert(clears == 4 && switches == 3 && playback.stamp == stamp_before_clear);
         track = 0;
         clear_error = -1;
         assert(PlaybackSwitchAudio(&context, &track) < 0);
@@ -161,6 +198,50 @@ int main(void)
         assert(clears == 7 && switches == 5 && selected == 0);
         assert(!playback.isSeeking && !playback.isAudioSwitching);
         dash_seek = 0;
+    }
+    /* the continue after a pause: when the decoders run again (a write that
+     * blocked through the pause returns), the time of this continue is
+     * already set, so the long-gap check of the play thread sees no gap */
+    {
+        int64_t before;
+        assert(!PlaybackPause(&context) && playback.isPaused);
+        before = av_gettime_relative();
+        assert(!PlaybackContinue(&context) && !playback.isPaused);
+        assert(continue_paused == 1 && continue_time >= before);
+        assert(!pts_clock_video_gap(continue_time + 1, continue_time - INT64_C(20) * 1000000,
+                                    continue_time, 0));
+    }
+    /* an audio switch in the pause: the continue seeks once to the position
+     * of the pause, which the switch of the output has cleared; not after
+     * slow motion or winding from the pause, and not in a later pause */
+    {
+        int old_clears;
+        playback.isDash = 0;
+        position = 5613750; /* 62.375 seconds */
+        track = !selected;
+        assert(!PlaybackPause(&context));
+        assert(!PlaybackSwitchAudio(&context, &track) && selected == track);
+        assert(position == 0 && abs_seeks == 0);
+        old_clears = clears;
+        /* the seek clears the output */
+        assert(!PlaybackContinue(&context));
+        assert(abs_seeks == 1 && abs_ms == 62375 && !abs_paused && clears == old_clears + 1);
+        assert(!playback.seekOnContinue && !playback.isSeeking);
+        assert(!PlaybackPause(&context) && !PlaybackContinue(&context));
+        assert(abs_seeks == 1);
+
+        track = !selected;
+        assert(!PlaybackPause(&context) && !PlaybackSwitchAudio(&context, &track));
+        playback.SlowMotion = 2;
+        assert(!PlaybackContinue(&context) && abs_seeks == 1);
+
+        track = !selected;
+        assert(!PlaybackPause(&context) && !PlaybackSwitchAudio(&context, &track));
+        playback.isPaused = 0; /* as winding from the pause does */
+        assert(playback.seekOnContinue);
+        assert(!PlaybackPause(&context) && !playback.seekOnContinue);
+        assert(!PlaybackContinue(&context) && abs_seeks == 1);
+        playback.isDash = 1;
     }
     playback.isPlaying = 0;
     sync_error = -1;

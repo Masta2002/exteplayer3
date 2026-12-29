@@ -22,14 +22,15 @@ $cc -g -fsanitize=address,undefined -Wall -Werror -Iinclude tests/drm_key16_test
 timeout 20 "$tmp/drm_key16"
 rm -f "$tmp/drm_key16"
 # Decoder restarts of the DVB output: the audio restart behind a buffer clear
-# and the video writer on OUTPUT_SWITCH "video".
+# and the video writer on OUTPUT_SWITCH "video", none after the stop.
 $cc -g -fsanitize=undefined -ffunction-sections -fdata-sections \
     -Wno-deprecated-declarations -Iinclude -Iexternal -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" \
     tests/dvb_restart_test.c tools/debug.c -Wl,--gc-sections -pthread -o "$tmp/dvb_restart"
 timeout 20 "$tmp/dvb_restart"
 rm -f "$tmp/dvb_restart"
 # The stop of the DVB decoders: once per device for OUTPUT_STOP and
-# OUTPUT_CLOSE together, with the requests of a recording driver.
+# OUTPUT_CLOSE together, with the requests of a recording driver; no open of
+# a late audio track after the stop.
 $cc -g -fsanitize=undefined -ffunction-sections -fdata-sections \
     -Wno-deprecated-declarations -Iinclude -Iexternal -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" \
     tests/decoder_stop_test.c tools/debug.c -Wl,--gc-sections -pthread -o "$tmp/decoder_stop"
@@ -85,7 +86,12 @@ for test in manager container output dvb pts pcm_export playback buffering write
         sources="$sources output/writer/mipsel/writer.c output/writer/common/misc.c"
     fi
     libs=""
+    if [ "$test" = playback ]; then
+        # av_gettime_relative() of the continue time
+        libs="$FFMPEG_BUILD/libavutil/libavutil.a -lm"
+    fi
     if [ "$test" = container ]; then
+        sources="$sources manager/manager.c manager/audio.c manager/video.c manager/subtitle.c tools/hevc_hdr.c"
         libs="$FFMPEG_BUILD/libavformat/libavformat.a $FFMPEG_BUILD/libavcodec/libavcodec.a $FFMPEG_BUILD/libswresample/libswresample.a $FFMPEG_BUILD/libavutil/libavutil.a -lm"
     fi
     # ASan global registration retains the full container command table.
@@ -317,8 +323,9 @@ $cc -g -fsanitize=undefined -ffunction-sections -fdata-sections -DH264_LEVEL41_D
     -Wl,--gc-sections -pthread -o "$tmp/h264_level"
 timeout 20 "$tmp/h264_level"
 # MP4 files with the avcC of replay clips (SPS and PPS twice, a zero at the
-# end of a PPS; a zero between two PPS) through the H.264 writer: each set
-# once and without trailing zeros, every frame decodes from what it wrote.
+# end of a PPS; a zero between two PPS), with sets of over 2 KB in the avcC
+# or only in the samples, through the H.264 writer: each set once and
+# without trailing zeros, every frame decodes from what it wrote.
 python3 tests/h264_avcc_mp4.py "$FFMPEG_BUILD/ffmpeg" "$tmp" > /dev/null
 sources="tests/h264_avcc_test.c tools/debug.c output/writer/common/pes.c output/writer/common/misc.c"
 sources="$sources output/writer/mipsel/h264.c output/writer/mipsel/writer.c"
@@ -329,6 +336,8 @@ $cc -g -fsanitize=undefined -ffunction-sections -fdata-sections -Wno-deprecated-
     "$FFMPEG_BUILD/libavutil/libavutil.a" -lm ${FFMPEG_EXTRA_LIBS:-} -o "$tmp/h264_avcc"
 timeout 20 "$tmp/h264_avcc" "$tmp/avcc-repeated.mp4" 1 1 10
 timeout 20 "$tmp/h264_avcc" "$tmp/avcc-stray.mp4" 1 2 10
+timeout 20 "$tmp/h264_avcc" "$tmp/avcc-large.mp4" 2 2 10
+timeout 20 "$tmp/h264_avcc" "$tmp/avcc-in-band.mp4" 2 2 10
 # The sh4 output is built only for sh4 receivers: compile its sources here as
 # the recipe lists them, so that they keep compiling.
 for f in output/linuxdvb_sh4.c output/writer/sh4/writer.c output/writer/sh4/aac.c \
