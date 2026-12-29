@@ -84,38 +84,27 @@ static int                     resetPending = 0;
 /* MISC Functions                */
 /* ***************************** */
 
-/* Room for all SPS and PPS of a stream as Annex B NAL units (start code +
- * data each); PreparCodecData() converts the avcC into a buffer of this size. */
-#define AVCC_TMP_SIZE 2048
-
-// Please see: https://bugzilla.mozilla.org/show_bug.cgi?id=1105771
-static int32_t UpdateExtraData(uint8_t **ppExtraData, uint32_t *pExtraDataSize, uint8_t *pData, uint32_t dataSize)
+/* The SPS and PPS of a sample as UpdateExtraData() puts them in an avcC. */
+typedef struct
 {
-    uint8_t *aExtraData = *ppExtraData;
-    
-    if (aExtraData[0] != 1 || !pData) {
-        // Not AVCC or nothing to update with.
-        return -1;
-    }
-    
-    int32_t nalsize = (aExtraData[4] & 3) + 1;
-    
-    uint8_t sps[AVCC_TMP_SIZE];
-    uint32_t spsIdx = 0;
-    
-    uint32_t numSps = 0;
-    
-    uint8_t pps[AVCC_TMP_SIZE];
-    uint32_t ppsIdx = 0;
-    
-    uint8_t numPps = 0;
+    uint32_t numSps;
+    uint32_t numPps;
+    uint32_t spsBytes;    /* in the avcC: a 16 bit length and the data each */
+    uint32_t ppsBytes;
+    uint32_t firstSpsLen;
+} AvccSetSizes_t;
 
-    /* what the collected sets need in PreparCodecData(), where each one
-     * gets a 4 byte start code instead of the 2 byte length it has here */
-    uint32_t annexbLen = 0;
+/* Walks the NAL units of a sample with "nalsize" byte lengths and collects
+ * its SPS and PPS. With sps and pps NULL it only counts them; else they are
+ * written there as avcC entries, a 16 bit length and the data each. Returns
+ * -1 for NAL lengths beyond the sample and for sets an avcC cannot hold: 31
+ * SPS (5 bit count), 255 PPS (8 bit count), 65535 bytes (16 bit length). */
+static int32_t AvccCollectSets(const uint8_t *pData, uint32_t dataSize, int32_t nalsize,
+                               AvccSetSizes_t *sizes, uint8_t *sps, uint8_t *pps)
+{
+    const uint8_t *d = pData;
 
-    // Find SPS and PPS NALUs in AVCC data
-    uint8_t *d = pData;
+    memset(sizes, 0, sizeof(*sizes));
     while (d + nalsize < pData + dataSize)
     {
         /* the NAL length has 1 to 4 bytes, as told by the avcC */
@@ -130,96 +119,87 @@ static int32_t UpdateExtraData(uint8_t **ppExtraData, uint32_t *pExtraDataSize, 
             h264_err("NAL length %u beyond the packet\n", nalLen);
             return -1;
         }
-        
+
         /* an empty NAL has no type, the byte belongs to the next length */
         uint8_t nalType = nalLen ? d[nalsize] & 0x1f : 0;
-        if (nalType == 7) 
-        { /* SPS */
-        
-            if (annexbLen + 4 + nalLen > AVCC_TMP_SIZE)
+        if (nalType == 7 || nalType == 8)
+        {
+            int isSps = nalType == 7;
+            uint32_t *num = isSps ? &sizes->numSps : &sizes->numPps;
+            uint32_t *bytes = isSps ? &sizes->spsBytes : &sizes->ppsBytes;
+            uint8_t *out = isSps ? sps : pps;
+
+            if (*num == (isSps ? 31u : 255u) || nalLen > 0xffff)
             {
-                h264_err("SPS no free space to copy...\n");
+                h264_err("%s %u of %u bytes does not fit an avcC\n", isSps ? "SPS" : "PPS", *num + 1, nalLen);
                 return -1;
             }
-            annexbLen += 4 + nalLen;
-
-            // 16 bits size
-            sps[spsIdx++] = (uint8_t)(0xFF & (nalLen >> 8));
-            sps[spsIdx++] = (uint8_t)(0xFF & nalLen);
-
-            memcpy(&(sps[spsIdx]), d + nalsize, nalLen);
-            spsIdx += nalLen;
-            
-            numSps += 1;
-            
-            h264_printf(10, "SPS len[%u]...\n", nalLen);
-        } 
-        else if (nalType == 8)
-        { /* PPS */
-
-            /* the avcC count of the PPS has 8 bits */
-            if (numPps == 255)
+            if (out)
             {
-                h264_err("too many PPS...\n");
-                return -1;
+                out += *bytes;
+                out[0] = (uint8_t)(nalLen >> 8);
+                out[1] = (uint8_t)nalLen;
+                memcpy(out + 2, d + nalsize, nalLen);
             }
-
-            if (annexbLen + 4 + nalLen > AVCC_TMP_SIZE)
+            if (isSps && !*num)
             {
-                h264_err("PPS not free space to copy...\n");
-                return -1;
+                sizes->firstSpsLen = nalLen;
             }
-            annexbLen += 4 + nalLen;
-
-            // 16 bits size
-            pps[ppsIdx++] = (uint8_t)(0xFF & (nalLen >> 8));
-            pps[ppsIdx++] = (uint8_t)(0xFF & nalLen);
-
-            memcpy(&(pps[ppsIdx]), d + nalsize, nalLen);
-            ppsIdx += nalLen;
-            
-            numPps += 1;
-            
-            h264_printf(10, "PPS len[%u]...\n", nalLen);
+            *bytes += 2 + nalLen;
+            *num += 1;
+            h264_printf(10, "%s len[%u]...\n", isSps ? "SPS" : "PPS", nalLen);
         }
         d += nalsize + nalLen;
     }
-    /* profile and level are taken from the first SPS, the SPS count has 5 bits */
-    if (numSps == 0 || numSps > 31 || spsIdx < 6)
+    return 0;
+}
+
+/* Builds an avcC from the SPS and PPS of a sample, for streams whose avcC
+ * has no usable sets. The new avcC is sized from the sets, they are not
+ * limited to a fixed buffer.
+ * Please see: https://bugzilla.mozilla.org/show_bug.cgi?id=1105771 */
+static int32_t UpdateExtraData(uint8_t **ppExtraData, uint32_t *pExtraDataSize, uint8_t *pData, uint32_t dataSize)
+{
+    uint8_t *aExtraData = *ppExtraData;
+    AvccSetSizes_t sizes;
+    int32_t nalsize;
+    uint32_t size;
+
+    if (*pExtraDataSize < 5 || aExtraData[0] != 1 || !pData)
+    {
+        // Not AVCC or nothing to update with.
+        return -1;
+    }
+    nalsize = (aExtraData[4] & 3) + 1;
+
+    /* profile and level are taken from the first SPS */
+    if (AvccCollectSets(pData, dataSize, nalsize, &sizes, NULL, NULL) ||
+        !sizes.numSps || sizes.firstSpsLen < 4)
     {
         return -1;
     }
 
-    uint32_t idx = 0;
-    aExtraData = malloc(7 + spsIdx + ppsIdx);
+    size = 7 + sizes.spsBytes + sizes.ppsBytes;
+    aExtraData = malloc(size);
     if (!aExtraData)
     {
         h264_err("allocating codec data failed\n");
         return -1;
     }
+    /* the same sample again: the same sets, now written in place */
+    AvccCollectSets(pData, dataSize, nalsize, &sizes, aExtraData + 6, aExtraData + 7 + sizes.spsBytes);
+
+    aExtraData[0] = 0x1;                       // version
+    aExtraData[1] = aExtraData[6 + 3];         // profile, behind the length and NAL header of the first SPS
+    aExtraData[2] = aExtraData[6 + 4];         // profile compat
+    aExtraData[3] = aExtraData[6 + 5];         // level
+    aExtraData[4] = 0xfc | (nalsize - 1);      // nal size - 1
+    aExtraData[5] = 0xe0 | sizes.numSps;
+    aExtraData[6 + sizes.spsBytes] = (uint8_t)sizes.numPps;
+
+    h264_printf(10, "aExtraData len[%u]...\n", size);
     *ppExtraData = aExtraData;
-    aExtraData[idx++] = 0x1;            // version
-    aExtraData[idx++] = sps[3];         // profile
-    aExtraData[idx++] = sps[4];         // profile compat
-    aExtraData[idx++] = sps[5];         // level
-    aExtraData[idx++] = 0xfc | (nalsize - 1); // nal size - 1
-    
-    aExtraData[idx++] = 0xe0 | numSps;
-    if (numSps)
-    {
-        memcpy(&(aExtraData[idx]), sps, spsIdx);
-        idx += spsIdx;
-    }
-    
-    aExtraData[idx++] = numPps;
-    if (numPps)
-    {
-        memcpy(&(aExtraData[idx]), pps, ppsIdx);
-        idx += ppsIdx;
-    }
-    
-    h264_printf(10, "aExtraData len[%u]...\n", idx);
-    *pExtraDataSize = idx;
+    *pExtraDataSize = size;
     return 0;
 }
 
@@ -253,8 +233,29 @@ static int LimitSpsLevelWanted(void)
     return wanted;
 }
 
-/* Log the level of a SPS from avcC and limit it to 4.1 where wanted, see
- * LimitSpsLevelWanted(). */
+/* Streams marked level 5.2 or 6.x even at 720p get no picture from the
+ * decoder of an ARM Broadcom box (Vu+ Uno 4K SE: 5.2 and 6.0 stay black,
+ * the same clip as 5.1 plays). Levels above 5.1 are written as 5.1 on any
+ * CPU: 5.2 has the same frame buffer size (MaxDpbMbs) as 5.1, only more
+ * throughput, and 6.x is beyond every receiver decoder. */
+#define SPS_LEVEL_DECODER_MAX 51
+
+/* The level to write instead of "level", or -1 when it stays. */
+static int SpsLevelLimit(uint8_t level)
+{
+    if (level > 0x29 && LimitSpsLevelWanted())
+    {
+        return 0x29;
+    }
+    if (level > SPS_LEVEL_DECODER_MAX)
+    {
+        return SPS_LEVEL_DECODER_MAX;
+    }
+    return -1;
+}
+
+/* Log the level of a SPS from avcC and limit it where wanted, see
+ * SpsLevelLimit(). */
 static void LimitSpsLevel(unsigned char *sps, unsigned int len)
 {
     static const uint8_t profile_num[] = { 66, 77, 88, 100 };
@@ -270,10 +271,12 @@ static void LimitSpsLevel(unsigned char *sps, unsigned int len)
         if (sps[1] == profile_num[i])
         {
             uint8_t level_org = sps[3];
-            if (level_org > 0x29 && LimitSpsLevelWanted())
+            int level = SpsLevelLimit(level_org);
+            if (level >= 0)
             {
-                h264_printf(10, "H264 %s profile@%d.%d patched down to 4.1!", profile_str[i], level_org / 10 , level_org % 10);
-                sps[3] = 0x29; // level 4.1
+                h264_printf(10, "H264 %s profile@%d.%d patched down to %d.%d!", profile_str[i],
+                            level_org / 10, level_org % 10, level / 10, level % 10);
+                sps[3] = (unsigned char)level;
             }
             else
             {
@@ -360,11 +363,11 @@ static int SpsConstraintByte(const uint8_t *sps, unsigned int len)
 }
 
 /* The level byte to write for the SPS NAL unit "sps" of "len" bytes, or -1
- * when it stays as it is: the limit of LimitSpsLevel() for the SPS of the
+ * when it stays as it is: the limit of SpsLevelLimit() for the SPS of the
  * stream (in-band, Annex B), without its log line for every SPS. */
 static int SpsLevelByte(const uint8_t *sps, unsigned int len)
 {
-    if (len < 4 || (sps[0] & 0x1f) != 7 || sps[3] <= 0x29 || !LimitSpsLevelWanted())
+    if (len < 4 || (sps[0] & 0x1f) != 7)
     {
         return -1;
     }
@@ -374,7 +377,7 @@ static int SpsLevelByte(const uint8_t *sps, unsigned int len)
     case 77:
     case 88:
     case 100:
-        return 0x29;
+        return SpsLevelLimit(sps[3]);
     default:
         return -1;
     }
@@ -392,7 +395,7 @@ typedef struct
 /* The constraint byte and the level byte to write for a SPS, see
  * SpsConstraintByte() and SpsLevelByte(), into the next two bytes of
  * "bytes": 0 when both stay as they are or there is no room. Both are
- * RBSP bytes (see SpsConstraintByte()), and a level of 4.1 is not 0. */
+ * RBSP bytes (see SpsConstraintByte()), and a limited level is not 0. */
 static int SpsPatch(const uint8_t *sps, unsigned int len, ConstraintBytes_t *bytes)
 {
     int constraint;
@@ -475,8 +478,8 @@ static int AddAnnexB(struct iovec *iov, int ic, int room, uint8_t *buf, uint32_t
 
 static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigned int *NalLength)
 {
-    unsigned char tmp[AVCC_TMP_SIZE];
-    AnnexBSets_t sets = {.buf = tmp, .size = sizeof(tmp)};
+    unsigned char *tmp;
+    AnnexBSets_t sets = {0};
     unsigned int num_sps = 0;
     unsigned int num_pps = 0;
     unsigned int i;
@@ -505,11 +508,22 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
      * for B slices) and never repeat it in-band. Each set goes once and
      * without trailing zeros: replay clips have SPS and PPS twice in
      * the avcC, one PPS with a zero byte at its end, and the decoders
-     * of the boxes showed no picture with them. */
+     * of the boxes showed no picture with them. The buffer is sized from
+     * the avcC: a PPS with a slice group map alone can take some KB, and
+     * a fixed buffer dropped all codec data then. */
+    sets.size = AvccAnnexBSize(cd_len);
+    tmp = sets.size ? malloc(sets.size) : NULL;
+    if (!tmp)
+    {
+        h264_err("allocating codec data failed\n");
+        return -1;
+    }
+    sets.buf = tmp;
     length_size = AvccToAnnexB(data, cd_len, &sets, &num_sps, &num_pps);
     if (!length_size)
     {
         h264_printf(10, "codec_data without usable SPS/PPS (%u SPS, %u PPS)", num_sps, num_pps);
+        free(tmp);
         return -2;
     }
     for (i = 0; i < sets.count; i++)
@@ -526,13 +540,7 @@ static int32_t PreparCodecData(unsigned char *data, unsigned int cd_len, unsigne
         }
     }
 
-    CodecData = malloc(sets.len);
-    if (!CodecData)
-    {
-        h264_err("allocating codec data failed\n");
-        return -1;
-    }
-    memcpy(CodecData, tmp, sets.len);
+    CodecData = tmp;
     CodecDataLen = sets.len;
     *NalLength = length_size;
     h264_printf(10, "H264 codec data: %u SPS, %u PPS, %u bytes", num_sps, num_pps, sets.len);

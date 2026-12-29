@@ -119,6 +119,7 @@ int32_t LinuxDvbBuffClose(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlush(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlushAudio(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffResume(Context_t *context) { (void)context; return 0; }
+int32_t LinuxDvbBuffDrain(Context_t *context, const char *type) { (void)context; (void)type; return 0; }
 void WriterWakeUp(void) {}
 int32_t LinuxDvbBuffSetSize(const uint32_t size) { (void)size; return 0; }
 uint32_t LinuxDvbBuffGetSize(void) { return 0; }
@@ -315,7 +316,8 @@ static void eac3_kept_after_ac3_start(void)
     assert(!full_switch("A_EAC3"));
 }
 
-/* A new start or a stop: the first DD+ switch after it is a full one again. */
+/* A new start: the first DD+ switch after it is a full one again. After the
+ * stop no switch reaches the decoder. */
 static void eac3_restart_after_play(void)
 {
     start_and_restart();
@@ -324,7 +326,9 @@ static void eac3_restart_after_play(void)
     assert(full_switch("A_EAC3"));
     assert(!full_switch("A_EAC3"));
     assert(!Command(&context, OUTPUT_STOP, "audio"));
-    assert(full_switch("A_EAC3"));
+    calls_reset();
+    assert(!Command(&context, OUTPUT_SWITCH, "audio"));
+    assert(!ncalls);
 }
 
 /* Every DD+ switch goes the full way where the restart is not used. */
@@ -343,14 +347,24 @@ static void full_other_model(void) { model = "uno4kse\n"; eac3_always_full(); }
 static void full_not_passthrough(void) { mode = "downmix\n"; eac3_always_full(); }
 static void full_not_a_vuplus(void) { stb = STB_OTHER; eac3_always_full(); }
 static void full_forced_off(void) { assert(!setenv("EP3_EAC3_RESTART", "0", 1)); eac3_always_full(); }
-static void full_dash_other_model(void) { playback.isDash = 1; model = "uno4kse\n"; eac3_always_full(); }
+static void full_dash_other_model(void)
+{
+    playback.isDash = 1;
+    model = "uno4kse\n";
+    encoding = "A_EAC3";
+    start();
+    assert(!full_switch("A_EAC3"));
+    assert(full_switch("A_AC3"));
+    assert(full_switch("A_EAC3"));
+    assert(!full_switch("A_EAC3"));
+}
 
 /* DASH: the DD+ -> DD+ switch keeps the decoder running as well and resets
  * the audio writer for the new representation. */
 static void dash_kept(void)
 {
     playback.isDash = 1;
-    start_and_restart();
+    start();
     resets = 0;
     assert(!full_switch("A_EAC3"));
     assert(resets == 1);
@@ -415,8 +429,10 @@ static void passthrough_clear(void)
     assert(!clear_restarts("A_AC3"));
     assert(!unsetenv("EP3_CLEAR_RESTART"));
     assert(!Command(&context, OUTPUT_STOP, "audio"));
-    /* no decoder running: nothing to restart */
-    assert(!clear_restarts("A_AC3"));
+    /* stopped: the buffer is cleared already, nothing is restarted */
+    calls_reset();
+    assert(!Command(&context, OUTPUT_CLEAR, "audio"));
+    assert(!ncalls);
 }
 
 static int run(const char *name, void (*test)(void))

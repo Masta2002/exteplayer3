@@ -87,6 +87,7 @@ int32_t LinuxDvbBuffClose(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlush(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlushAudio(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffResume(Context_t *context) { (void)context; return 0; }
+int32_t LinuxDvbBuffDrain(Context_t *context, const char *type) { (void)context; (void)type; return 0; }
 void WriterWakeUp(void) {}
 int32_t LinuxDvbBuffSetSize(const uint32_t size) { (void)size; return 0; }
 uint32_t LinuxDvbBuffGetSize(void) { return 0; }
@@ -213,6 +214,9 @@ static void stop_resets_to_stereo(void)
     request_count = 0;
     assert(!Command(&context, OUTPUT_STOP, "audio"));
     assert(selections(0, got, 4) == 0);
+    /* the next playback opens the device again (no device here: only the
+     * step of the open that allows a start after the stop) */
+    assert(LinuxDvbOpenAllowed(&audioStopped));
     request_count = 0;
     assert(!Command(&context, OUTPUT_PLAY, "audio"));
     assert(selections(0, got, 4) == 1 && got[0] == AUDIO_MONO_RIGHT);

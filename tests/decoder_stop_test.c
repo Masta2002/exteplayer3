@@ -77,7 +77,8 @@ int test_close(int fd)
 }
 
 stb_type_t GetSTBType(void) { return STB_VUPLUS; }
-int8_t PlaybackDieNow(int8_t value) { (void)value; return 0; }
+static int8_t die_now;
+int8_t PlaybackDieNow(int8_t value) { if (value) die_now = 1; return die_now; }
 void E2iSendMsg(const char *format, ...) { (void)format; }
 
 static int reset_writer(void) { return 0; }
@@ -112,6 +113,7 @@ int32_t LinuxDvbBuffClose(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlush(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffFlushAudio(Context_t *context) { (void)context; return 0; }
 int32_t LinuxDvbBuffResume(Context_t *context) { (void)context; return 0; }
+int32_t LinuxDvbBuffDrain(Context_t *context, const char *type) { (void)context; (void)type; return 0; }
 void WriterWakeUp(void) {}
 int32_t LinuxDvbBuffSetSize(const uint32_t size) { (void)size; return 0; }
 uint32_t LinuxDvbBuffGetSize(void) { return 0; }
@@ -167,6 +169,14 @@ static int count_source(int fd, unsigned long request, int source)
     return n;
 }
 
+/* The source has not been given back to the demux yet: the play thread may
+ * still be in a write or a poll of the driver. */
+static void source_kept(void)
+{
+    assert(count_source(VIDEO_FD, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX) == 0);
+    assert(count_source(AUDIO_FD, AUDIO_SELECT_SOURCE, AUDIO_SOURCE_DEMUX) == 0);
+}
+
 /* The device is stopped once, given back to the demux once and closed after
  * that: the last requests are the source and the close. */
 static void stopped_once(int stops_before)
@@ -206,11 +216,14 @@ static void start(void)
     both(OUTPUT_PLAY);
 }
 
-/* "q": PlaybackStop() sends OUTPUT_STOP, main() OUTPUT_CLOSE after it. */
+/* "q": PlaybackStop() sends OUTPUT_STOP and waits for the play thread,
+ * main() sends OUTPUT_CLOSE after it. The source changes with the close. */
 static void stop_then_close(void)
 {
     start();
     both(OUTPUT_STOP);
+    assert(count(VIDEO_FD, VIDEO_STOP) == 1 && count(AUDIO_FD, AUDIO_STOP) == 1);
+    source_kept();
     both(OUTPUT_CLOSE);
     stopped_once(0);
 }
@@ -278,7 +291,7 @@ static void stop_after_video_switch(void)
 }
 
 /* A DASH switch that fails after AUDIO_STOP leaves the decoder stopped:
- * the stop gives the source back without a second AUDIO_STOP. */
+ * the close gives the source back without a second AUDIO_STOP. */
 static void failed_dash_switch(void)
 {
     playback.isDash = 1;
@@ -327,6 +340,27 @@ static void twice(void)
     stopped_once(0);
 }
 
+/* A late audio track: the FFMPEG thread opens and plays the audio device
+ * while the stop of the playback, which had video only so far, has come.
+ * The device stays closed, nothing reaches it; the video is stopped once. */
+static void late_audio_after_stop(void)
+{
+    int i;
+    assert(!pthread_mutex_init(&LinuxDVBmutex, NULL));
+    assert(!Command(&context, OUTPUT_OPEN, "video"));
+    assert(!Command(&context, OUTPUT_PLAY, "video"));
+    PlaybackDieNow(1);
+    both(OUTPUT_STOP);
+    assert(Command(&context, OUTPUT_OPEN, "audio") < 0);
+    Command(&context, OUTPUT_PLAY, "audio");
+    assert(audiofd == -1);
+    for (i = 0; i < request_count; i++)
+        assert(requests[i].fd != AUDIO_FD);
+    assert(!Command(&context, OUTPUT_CLOSE, "video"));
+    assert(count(VIDEO_FD, VIDEO_STOP) == 1);
+    assert(count_source(VIDEO_FD, VIDEO_SELECT_SOURCE, VIDEO_SOURCE_DEMUX) == 1);
+}
+
 /* A second playback in the same process starts from the open again. */
 static void reopened(void)
 {
@@ -372,5 +406,6 @@ int main(void)
     failed += run("close after the audio mute", close_after_mute);
     failed += run("stop and close twice", twice);
     failed += run("second playback", reopened);
+    failed += run("late audio track after the stop", late_audio_after_stop);
     return failed ? 1 : 0;
 }
